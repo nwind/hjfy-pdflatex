@@ -1,0 +1,12 @@
+[package]
+name = "hjfy-pdftex-sys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "FFI bindings and C build for patched pdfTeX 1.40.29 (TeX Live 2026)."
+
+[dependencies]
+hjfy-cjk-ffi = { path = "../hjfy-cjk-ffi" }
+
+[build-dependencies]
+cc.workspace = true

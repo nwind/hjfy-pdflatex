@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hjfy-cjk-core",
+    "crates/hjfy-cjk-ffi",
+    "crates/hjfy-pdftex-sys",
+    "crates/hjfy-pdflatex",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+repository = "https://github.com/nwind/hjfy-latex"
+
+[workspace.dependencies]
+ttf-parser = "0.25"
+subsetter = "0.2"
+thiserror = "2"
+cc = "1"

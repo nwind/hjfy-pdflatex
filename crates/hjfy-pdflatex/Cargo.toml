@@ -1,0 +1,15 @@
+[package]
+name = "hjfy-pdflatex"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Drop-in pdfLaTeX replacement with native CJK support (patched pdfTeX 1.40.29 + Rust CJK core)."
+
+[[bin]]
+name = "hjfy-pdflatex"
+path = "src/main.rs"
+
+[dependencies]
+hjfy-cjk-core = { path = "../hjfy-cjk-core" }
+hjfy-cjk-ffi = { path = "../hjfy-cjk-ffi" }
+hjfy-pdftex-sys = { path = "../hjfy-pdftex-sys" }

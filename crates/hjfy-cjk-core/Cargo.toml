@@ -1,0 +1,11 @@
+[package]
+name = "hjfy-cjk-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Selective CJK UTF-8 classification, kinsoku line breaking, NFSS font mapping, OpenType metrics, and PDF CID Type0 subsetting for hjfy-pdflatex."
+
+[dependencies]
+ttf-parser.workspace = true
+subsetter.workspace = true
+thiserror.workspace = true

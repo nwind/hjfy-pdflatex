@@ -1,0 +1,210 @@
+//! End-to-end compilation tests for `hjfy-pdflatex`.
+//!
+//! Invokes the compiled `hjfy-pdflatex` binary on real LaTeX documents using the
+//! host TeX Live installation, then verifies PDF validity (`qpdf --check`),
+//! extracted text (`pdftotext`), and UTF-16BE PDF bookmarks (`qpdf --json`).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn bin_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_hjfy-pdflatex"))
+}
+
+fn compile_twice(dir: &Path, tex_name: &str, tex_content: &str) -> PathBuf {
+    fs::create_dir_all(dir).expect("create temp test dir");
+    fs::write(dir.join(tex_name), tex_content).expect("write tex file");
+
+    for pass in 1..=2 {
+        let out = Command::new(bin_path())
+            .current_dir(dir)
+            .args([
+                "-halt-on-error",
+                "-file-line-error",
+                "-interaction=nonstopmode",
+                tex_name,
+            ])
+            .output()
+            .expect("spawn hjfy-pdflatex");
+        assert!(
+            out.status.success(),
+            "hjfy-pdflatex pass {pass} failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
+
+    let pdf_path = dir.join(tex_name.replace(".tex", ".pdf"));
+    assert!(pdf_path.is_file(), "expected PDF at {}", pdf_path.display());
+
+    // Validate PDF structure with qpdf if installed.
+    if let Ok(qpdf) = Command::new("qpdf")
+        .args(["--check"])
+        .arg(&pdf_path)
+        .output()
+    {
+        assert!(
+            qpdf.status.success(),
+            "qpdf --check failed:\n{}",
+            String::from_utf8_lossy(&qpdf.stderr)
+        );
+    }
+
+    pdf_path
+}
+
+fn extract_text(pdf: &Path) -> String {
+    let out = Command::new("pdftotext")
+        .arg(pdf)
+        .arg("-")
+        .output()
+        .expect("run pdftotext");
+    assert!(
+        out.status.success(),
+        "pdftotext failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("Syntax Warning"),
+        "unexpected Poppler warning:\n{stderr}"
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn e2e_english_baseline_with_microtype_and_accents() {
+    let dir = std::env::temp_dir().join("hjfy_e2e_en_baseline");
+    let _ = fs::remove_dir_all(&dir);
+    let pdf = compile_twice(
+        &dir,
+        "en.tex",
+        r#"\documentclass{article}
+\usepackage[T1]{fontenc}
+\usepackage{microtype}
+\usepackage{hyperref}
+\begin{document}
+\section{Introduction}
+Hello M\"uller and Müller --- $E=mc^2$, $\pm 1$, $2 \times 3$.
+\end{document}
+"#,
+    );
+    let text = extract_text(&pdf);
+    assert!(text.contains("Introduction"), "text:\n{text}");
+    assert!(text.contains("Müller"), "text:\n{text}");
+    assert!(text.contains("—"), "text:\n{text}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_multilingual_cjk_styles_math_and_bookmarks() {
+    let dir = std::env::temp_dir().join("hjfy_e2e_cjk_full");
+    let _ = fs::remove_dir_all(&dir);
+    let pdf = compile_twice(
+        &dir,
+        "cjk.tex",
+        r#"\documentclass{article}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath}
+\usepackage{microtype}
+\usepackage{hyperref}
+\title{基于原生 pdfTeX 的多语种学术排版}
+\author{张三 \and Müller}
+\begin{document}
+\maketitle
+\section{引言与背景}
+简体中文、繁體中文、日本語テスト、한국어 테스트，混合 English 与 Müller。
+\textbf{粗体中文}、\textit{斜体中文}、\textsf{黑体中文}、\texttt{等宽中文}。
+\section{数学公式}
+行内公式：$\text{准确率} = \frac{\text{正确数}}{\text{总数}}$，以及裸数学中文：$x_{\text{总}} + 中文$。
+\end{document}
+"#,
+    );
+
+    let text = extract_text(&pdf);
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    for expected in [
+        "基于原生",
+        "引言与背景",
+        "简体中文",
+        "繁體中文",
+        "日本語テスト",
+        "한국어테스트",
+        "Müller。",
+        "粗体中文",
+        "斜体中文",
+        "黑体中文",
+        "等宽中文",
+        "准确率",
+        "正确数",
+        "总数",
+        "x总+中文",
+    ] {
+        assert!(
+            compact.contains(expected),
+            "missing `{expected}` in:\n{text}"
+        );
+    }
+
+    // Verify UTF-16BE Chinese PDF bookmarks via qpdf JSON output.
+    if let Ok(out) = Command::new("qpdf")
+        .args(["--json", "--json-key=outlines"])
+        .arg(&pdf)
+        .output()
+        && out.status.success()
+    {
+        let json = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            json.contains("引言与背景") && json.contains("数学公式"),
+            "missing Chinese outlines in qpdf json:\n{json}"
+        );
+    }
+
+    // Verify compact font subsetting (must be well under 1 MiB, not 18 MiB).
+    let meta = fs::metadata(&pdf).expect("pdf metadata");
+    assert!(
+        meta.len() < 1_000_000,
+        "PDF unexpectedly large ({} bytes); font subsetting may have failed",
+        meta.len()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_pdftex_native_packages_listings_px_pdfinfo_drivers() {
+    let dir = std::env::temp_dir().join("hjfy_e2e_pdftex_compat");
+    let _ = fs::remove_dir_all(&dir);
+    let pdf = compile_twice(
+        &dir,
+        "compat.tex",
+        r#"\pdfminorversion=7
+\pdfinfo{/CustomTag (hjfy-pdflatex-native)}
+\documentclass[pdftex]{article}
+\usepackage[T1]{fontenc}
+\usepackage[pdftex]{graphicx}
+\usepackage[pdftex]{xcolor}
+\usepackage{listings}
+\usepackage{microtype}
+\usepackage[pdftex]{hyperref}
+\hypersetup{pdftitle={原生 pdfTeX 兼容测试},pdfauthor={测试作者}}
+\begin{document}
+\section{原语与宏包兼容}
+像素单位：\hspace{12px}这是 12px 后的中文，\textcolor{blue}{蓝色中文文本}。
+\begin{lstlisting}[language=Python]
+# 中文注释
+def greet():
+    return "你好世界"
+\end{lstlisting}
+\end{document}
+"#,
+    );
+
+    let text = extract_text(&pdf);
+    assert!(text.contains("原语与宏包兼容"), "text:\n{text}");
+    assert!(text.contains("蓝色中文文本"), "text:\n{text}");
+    assert!(text.contains("中文注释"), "text:\n{text}");
+    assert!(text.contains("你好世界"), "text:\n{text}");
+    let _ = fs::remove_dir_all(&dir);
+}

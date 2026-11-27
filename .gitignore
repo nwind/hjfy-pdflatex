@@ -1,0 +1,11 @@
+/target
+**/*.rs.bk
+*.fmt
+*.log
+*.aux
+*.toc
+*.out
+*.pdf
+*.fls
+.DS_Store
+/tmp/
