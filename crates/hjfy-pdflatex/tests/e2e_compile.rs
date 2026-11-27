@@ -114,7 +114,7 @@ fn e2e_multilingual_cjk_styles_math_and_bookmarks() {
 \begin{document}
 \maketitle
 \section{引言与背景}
-简体中文、繁體中文、日本語テスト、한국어 테스트，混合 English 与 Müller。
+\MakeUppercase{引言与背景} --- 简体中文、繁體中文、日本語テスト、한국어 테스트，混合 English 与 Müller。
 \textbf{粗体中文}、\textit{斜体中文}、\textsf{黑体中文}、\texttt{等宽中文}。
 \section{数学公式}
 行内公式：$\text{准确率} = \frac{\text{正确数}}{\text{总数}}$，以及裸数学中文：$x_{\text{总}} + 中文$。
@@ -192,6 +192,10 @@ fn e2e_pdftex_native_packages_listings_px_pdfinfo_drivers() {
 \begin{document}
 \section{原语与宏包兼容}
 像素单位：\hspace{12px}这是 12px 后的中文，\textcolor{blue}{蓝色中文文本}。
+\newsavebox{\hjfyxformbox}
+\savebox{\hjfyxformbox}{FormXObject-Box}
+\pdfxform\hjfyxformbox
+表单对象旁边的中文：\pdfrefxform\pdflastxform{} 依然完整。
 \begin{lstlisting}[language=Python]
 # 中文注释
 def greet():
@@ -204,6 +208,8 @@ def greet():
     let text = extract_text(&pdf);
     assert!(text.contains("原语与宏包兼容"), "text:\n{text}");
     assert!(text.contains("蓝色中文文本"), "text:\n{text}");
+    assert!(text.contains("表单对象旁边的中文"), "text:\n{text}");
+    assert!(text.contains("依然完整"), "text:\n{text}");
     assert!(text.contains("中文注释"), "text:\n{text}");
     assert!(text.contains("你好世界"), "text:\n{text}");
     let _ = fs::remove_dir_all(&dir);

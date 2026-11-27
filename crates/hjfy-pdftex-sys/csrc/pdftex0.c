@@ -12371,7 +12371,14 @@ scanint ( void )
   lab20: if ( curtok == 3168 ) 
   {
     gettoken () ;
-    if ( curtok < 4095 || HJFY_IS_CJK_TOKEN ( curtok ) ) 
+    if ( HJFY_IS_CJK_TOKEN ( curtok ) )
+    {
+      /* pdfTeX is an 8-bit engine; macros such as expl3 \MakeUppercase test
+       * `<char> < 128 to avoid multi-byte UTF-8 byte-decoding. Returning 127
+       * (uncased non-letter < 128) lets them pass CJK tokens through intact. */
+      curval = 127 ;
+    }
+    else if ( curtok < 4095 ) 
     {
       curval = curchr ;
       if ( curcmd <= 2 ) {
@@ -25432,7 +25439,14 @@ zpdfshipout ( halfword p , boolean shippingpage )
 	pdfximagelist = -268435455L ;
 	pdftextprocset = false ;
 	pdfimageprocset = 0 ;
-	pdfshipout ( pdfmem [objtab [pdfcurform ].int4 + 3 ], false ) ;
+	{
+	  uint8_t hjfy_save_face_used[HJFY_MAX_CJK_FACES] ;
+	  int hjfy_save_any_used = hjfy_cjk_any_used_on_page ;
+	  memcpy ( hjfy_save_face_used , hjfy_cjk_face_used_on_page , sizeof ( hjfy_save_face_used ) ) ;
+	  pdfshipout ( pdfmem [objtab [pdfcurform ].int4 + 3 ], false ) ;
+	  memcpy ( hjfy_cjk_face_used_on_page , hjfy_save_face_used , sizeof ( hjfy_save_face_used ) ) ;
+	  hjfy_cjk_any_used_on_page = hjfy_save_any_used ;
+	}
 	pdfcurform = savedpdfcurform ;
 	pdffontlist = savefontlist ;
 	pdfobjlist = saveobjlist ;
