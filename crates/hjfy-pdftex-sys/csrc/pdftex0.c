@@ -10924,6 +10924,9 @@ expand ( void )
 	  backerror () ;
 	} 
 	isincsname = b ;
+#ifdef HJFY_CJK
+	hjfy_trace_sink ( HJFY_TRACE_SINK_CSNAME ) ;
+#endif
 	j = first ;
 	p = mem [r ].hh .v.RH ;
 	while ( p != -268435455L ) {
@@ -15658,6 +15661,9 @@ scanfilename ( void )
     } 
   } 
   lab30: endname () ;
+#ifdef HJFY_CJK
+  hjfy_trace_sink ( HJFY_TRACE_SINK_PATH ) ;
+#endif
   nameinprogress = false ;
   warningindex = savewarningindex ;
 } 

@@ -222,8 +222,14 @@ fn e2e_prose_trace_captures_active_lines_macros_and_skips_dead_branches() {
     fs::create_dir_all(&dir).unwrap();
     let tex_path = dir.join("trace_main.tex");
     let inc_path = dir.join("sub.tex");
+    let sty_path = dir.join("localhelper.sty");
     let trace_path = dir.join("prose_trace.json");
 
+    fs::write(
+        &sty_path,
+        "\\ProvidesPackage{localhelper}\n\\newcommand{\\mybadge}[1]{\\textbf{[Note]} #1}\n\\newcommand{\\mykey}[1]{\\expandafter\\def\\csname hjfykey@#1\\endcsname{1}}\n",
+    )
+    .unwrap();
     fs::write(
         &inc_path,
         "Included visible prose line.\n\\iffalse\nDead included line.\n\\fi\n",
@@ -232,13 +238,20 @@ fn e2e_prose_trace_captures_active_lines_macros_and_skips_dead_branches() {
     fs::write(
         &tex_path,
         r#"\documentclass{article}
+\usepackage{amsmath}
+\usepackage{localhelper}
 \newcommand{\mycard}[2]{\textbf{#2}}
 \begin{document}
-Direct prose on line four.
+Direct prose on line six.
 \iffalse
-Dead branch text on line six should not appear.
+Dead branch text on line eight should not appear.
+\begin{table}
+Dead table caption text.
+\end{table}
 \fi
 \mycard{unused-key}{Macro expanded visible text}
+\mybadge{Custom badge prose content}
+\mykey{secret_token}
 \input{sub.tex}
 \end{document}
 "#,
@@ -259,16 +272,37 @@ Dead branch text on line six should not appear.
     );
 
     let json = fs::read_to_string(&trace_path).expect("trace json should be written");
-    assert!(json.contains("\"schema_version\":1"), "json:\n{json}");
+    assert!(json.contains("\"schema_version\":2"), "json:\n{json}");
     assert!(json.contains("\"trace_main.tex\""), "json:\n{json}");
     assert!(json.contains("\"sub.tex\""), "json:\n{json}");
-    // Line 4: direct prose
-    assert!(json.contains("\"4\":{\"d\":"), "missing line 4:\n{json}");
-    // Line 6: dead \iffalse branch must NOT appear
-    assert!(!json.contains("\"6\":{"), "dead branch line 6 leaked:\n{json}");
-    // Line 8: \mycard macro expansion must appear with m > 0
-    assert!(json.contains("\"8\":{"), "missing macro line 8:\n{json}");
+    // Packages: localhelper (local) and amsmath/article (dist)
+    assert!(
+        json.contains("\"localhelper\":{\"ext\":\"sty\",\"origin\":\"local\",\"path\":\"localhelper.sty\"}"),
+        "missing localhelper package:\n{json}"
+    );
+    assert!(
+        json.contains("\"amsmath\":{\"ext\":\"sty\",\"origin\":\"dist\"}"),
+        "missing dist amsmath package:\n{json}"
+    );
+    // Line 6: direct prose with column spans & env
+    assert!(json.contains("\"6\":{\"d\":"), "missing line 6:\n{json}");
+    assert!(json.contains("\"spans\":[["), "missing spans:\n{json}");
+    assert!(json.contains("\"envs_seen\":["), "missing envs_seen:\n{json}");
+    // Dead \iffalse branch (lines 8-11) and dead table env must NOT appear
+    assert!(!json.contains("\"8\":{"), "dead branch line 8 leaked:\n{json}");
+    assert!(!json.contains("\"table\""), "dead table env leaked:\n{json}");
+    // Line 13: \mycard macro expansion must appear with m > 0
+    assert!(json.contains("\"13\":{"), "missing macro line 13:\n{json}");
     assert!(json.contains("Macroexpanded") || json.contains("Macro"), "json:\n{json}");
+    // Macro evidence: mybadge has prose_chars > 0; mykey has csname_hits > 0 and prose_chars == 0
+    assert!(
+        json.contains("\"mybadge\":{\"prose_chars\":") && !json.contains("\"mybadge\":{\"prose_chars\":0"),
+        "expected mybadge prose evidence:\n{json}"
+    );
+    assert!(
+        json.contains("\"mykey\":{\"prose_chars\":0,\"math_chars\":0,\"tt_chars\":0,\"csname_hits\":1"),
+        "expected mykey csname sink evidence:\n{json}"
+    );
     // sub.tex line 1 visible, line 3 dead
     assert!(json.contains("Included"), "missing sub.tex line 1:\n{json}");
     assert!(!json.contains("Deadincluded"), "dead sub.tex line leaked:\n{json}");

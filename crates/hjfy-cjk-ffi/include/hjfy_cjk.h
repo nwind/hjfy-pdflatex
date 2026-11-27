@@ -94,6 +94,16 @@ int hjfy_cjk_encode_pdf_string(const uint8_t *raw, size_t len, uint8_t **out_hex
 void hjfy_cjk_free_bytes(uint8_t *ptr, size_t len);
 
 /* 6. Engine-assisted source-span prose tracing (zero overhead when disabled). */
+typedef enum {
+    HJFY_TRACE_MODE_TEXT = 0,
+    HJFY_TRACE_MODE_MATH = 1
+} HjfyTraceMode;
+
+typedef enum {
+    HJFY_TRACE_SINK_CSNAME = 1,
+    HJFY_TRACE_SINK_PATH   = 2
+} HjfyTraceSink;
+
 int  hjfy_prose_trace_enabled(void);
 void hjfy_prose_trace_record_file(const char *file_path, size_t file_path_len);
 void hjfy_prose_trace_record_char(
@@ -102,6 +112,29 @@ void hjfy_prose_trace_record_char(
     uint32_t line_no,
     uint32_t codepoint,
     uint8_t is_macro_expansion
+);
+void hjfy_prose_trace_record_char_v2(
+    const char *file_path,
+    size_t file_path_len,
+    uint32_t line_no,
+    uint32_t byte_col,
+    uint32_t codepoint,
+    uint8_t is_macro_expansion,
+    uint8_t mode,
+    uint8_t is_tt_font,
+    const char *env_name,
+    size_t env_name_len,
+    const char *macro_chain,
+    size_t macro_chain_len
+);
+void hjfy_prose_trace_record_sink(
+    const char *file_path,
+    size_t file_path_len,
+    uint32_t line_no,
+    uint32_t byte_col,
+    uint8_t sink_kind,
+    const char *macro_chain,
+    size_t macro_chain_len
 );
 void hjfy_prose_trace_flush(void);
 

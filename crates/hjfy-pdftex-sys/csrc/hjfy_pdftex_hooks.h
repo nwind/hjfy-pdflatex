@@ -413,11 +413,28 @@ static inline void hjfy_write_all_cjk_pdf_fonts(void) {
     }
 }
 
-/* Engine-assisted source-span prose tracing (zero overhead when disabled). */
-static inline void hjfy_trace_resolve_file_line(
+/* Engine-assisted source-span prose tracing v2 (zero overhead when disabled). */
+static inline uint32_t hjfy_trace_frame_col(const instaterecord *fr) {
+    integer s = fr->startfield;
+    integer l = fr->locfield;
+    integer lim = fr->limitfield;
+    if (l <= s) {
+        return 0;
+    }
+    integer diff = l - s - 1;
+    integer maxc = (lim >= s) ? (lim - s) : diff;
+    if (diff > maxc) {
+        diff = maxc;
+    }
+    return (diff > 0) ? (uint32_t)diff : 0;
+}
+
+static inline void hjfy_trace_resolve_frame(
     const char **out_path,
     size_t *out_len,
-    uint32_t *out_line
+    uint32_t *out_line,
+    uint32_t *out_col,
+    integer *out_file_stack_idx
 ) {
     integer level = inopen;
     while (level > 0 && fullsourcefilenamestack[level] == 0) {
@@ -427,6 +444,8 @@ static inline void hjfy_trace_resolve_file_line(
         *out_path = NULL;
         *out_len = 0;
         *out_line = 0;
+        if (out_col) *out_col = 0;
+        if (out_file_stack_idx) *out_file_stack_idx = -1;
         return;
     }
     strnumber fn = fullsourcefilenamestack[level];
@@ -435,6 +454,91 @@ static inline void hjfy_trace_resolve_file_line(
     *out_path = (const char *)&strpool[a];
     *out_len = (b > a) ? (size_t)(b - a) : 0;
     *out_line = (uint32_t)((level == inopen) ? line : linestack[level + 1]);
+
+    uint32_t col = 0;
+    integer file_idx = -1;
+    if (curinput.statefield != 0) {
+        col = hjfy_trace_frame_col(&curinput);
+        file_idx = inputptr;
+    } else {
+        for (integer k = inputptr - 1; k >= 0; --k) {
+            if (inputstack[k].statefield != 0) {
+                col = hjfy_trace_frame_col(&inputstack[k]);
+                file_idx = k;
+                break;
+            }
+        }
+    }
+    if (out_col) *out_col = col;
+    if (out_file_stack_idx) *out_file_stack_idx = file_idx;
+}
+
+static inline int hjfy_trace_append_macro_cs(halfword cs, char *buf, size_t *pos, size_t cap) {
+    if (cs < 514 || cs > eqtbtop || (cs >= 26627 && cs <= 30192) || (cs >= 15526 && cs < 17626)) {
+        return 0;
+    }
+    strnumber s = hash[cs].v.RH;
+    if (s <= 0 || s >= strptr) {
+        return 0;
+    }
+    poolpointer a = strstart[s];
+    poolpointer b = strstart[s + 1];
+    if (b <= a) {
+        return 0;
+    }
+    size_t nlen = (size_t)(b - a);
+    if (nlen == 0 || nlen > 48) {
+        return 0;
+    }
+    for (size_t i = 0; i < nlen; ++i) {
+        unsigned char c = (unsigned char)strpool[a + (poolpointer)i];
+        int is_alpha = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+        if (!is_alpha && !(c == '*' && i + 1 == nlen)) {
+            return 0;
+        }
+    }
+    size_t need = (*pos > 0 ? 1 : 0) + nlen;
+    if (*pos + need >= cap) {
+        return 0;
+    }
+    if (*pos > 0) {
+        buf[(*pos)++] = '|';
+    }
+    for (size_t i = 0; i < nlen; ++i) {
+        buf[(*pos)++] = (char)strpool[a + (poolpointer)i];
+    }
+    buf[*pos] = '\0';
+    return 1;
+}
+
+static inline size_t hjfy_trace_collect_macro_chain(integer file_idx, char *buf, size_t cap) {
+    buf[0] = '\0';
+    if (file_idx < 0 || curinput.statefield != 0) {
+        return 0;
+    }
+    size_t pos = 0;
+    int added = 0;
+    for (integer k = file_idx + 1; k < inputptr && added < 6; ++k) {
+        if (inputstack[k].statefield == 0 && inputstack[k].indexfield == 5) {
+            if (hjfy_trace_append_macro_cs(inputstack[k].namefield, buf, &pos, cap)) {
+                added++;
+            }
+        }
+    }
+    if (added < 6 && curinput.statefield == 0 && curinput.indexfield == 5) {
+        hjfy_trace_append_macro_cs(curinput.namefield, buf, &pos, cap);
+    }
+    return pos;
+}
+
+static inline int hjfy_trace_is_tt_family(const char *fam) {
+    if (!fam || fam[0] == '\0') return 0;
+    return strstr(fam, "tt") != NULL
+        || strstr(fam, "TT") != NULL
+        || strstr(fam, "mono") != NULL
+        || strstr(fam, "Mono") != NULL
+        || strstr(fam, "pcr") != NULL
+        || strstr(fam, "cmtl") != NULL;
 }
 
 static inline void hjfy_trace_file_open(void) {
@@ -444,7 +548,7 @@ static inline void hjfy_trace_file_open(void) {
     const char *path = NULL;
     size_t len = 0;
     uint32_t line_no = 0;
-    hjfy_trace_resolve_file_line(&path, &len, &line_no);
+    hjfy_trace_resolve_frame(&path, &len, &line_no, NULL, NULL);
     if (path != NULL && len > 0) {
         hjfy_prose_trace_record_file(path, len);
     }
@@ -457,11 +561,65 @@ static inline void hjfy_trace_prose_char(uint32_t cp) {
     const char *path = NULL;
     size_t len = 0;
     uint32_t line_no = 0;
-    hjfy_trace_resolve_file_line(&path, &len, &line_no);
-    if (path != NULL && len > 0) {
-        uint8_t is_macro = (curinput.statefield == 0) ? 1 : 0;
-        hjfy_prose_trace_record_char(path, len, line_no, cp, is_macro);
+    uint32_t byte_col = 0;
+    integer file_idx = -1;
+    hjfy_trace_resolve_frame(&path, &len, &line_no, &byte_col, &file_idx);
+    if (path == NULL || len == 0 || path[0] == '/') {
+        return;
     }
+    uint8_t is_macro = (curinput.statefield == 0) ? 1 : 0;
+    int abs_mode = curlist.modefield < 0 ? -curlist.modefield : curlist.modefield;
+    uint8_t mode = (abs_mode == 209) ? (uint8_t)HJFY_TRACE_MODE_MATH : (uint8_t)HJFY_TRACE_MODE_TEXT;
+
+    char env_name[64];
+    hjfy_read_nfss_macro("@currenvir", env_name, sizeof(env_name));
+    char nfss_fam[32];
+    hjfy_read_nfss_macro("f@family", nfss_fam, sizeof(nfss_fam));
+    uint8_t is_tt = (uint8_t)hjfy_trace_is_tt_family(nfss_fam);
+
+    char macro_chain[256];
+    size_t chain_len = hjfy_trace_collect_macro_chain(file_idx, macro_chain, sizeof(macro_chain));
+
+    hjfy_prose_trace_record_char_v2(
+        path,
+        len,
+        line_no,
+        byte_col,
+        cp,
+        is_macro,
+        mode,
+        is_tt,
+        env_name,
+        strlen(env_name),
+        macro_chain,
+        chain_len
+    );
+}
+
+static inline void hjfy_trace_sink(uint8_t sink_kind) {
+    if (!hjfy_prose_trace_enabled()) {
+        return;
+    }
+    const char *path = NULL;
+    size_t len = 0;
+    uint32_t line_no = 0;
+    uint32_t byte_col = 0;
+    integer file_idx = -1;
+    hjfy_trace_resolve_frame(&path, &len, &line_no, &byte_col, &file_idx);
+    if (path == NULL || len == 0 || path[0] == '/') {
+        return;
+    }
+    char macro_chain[256];
+    size_t chain_len = hjfy_trace_collect_macro_chain(file_idx, macro_chain, sizeof(macro_chain));
+    hjfy_prose_trace_record_sink(
+        path,
+        len,
+        line_no,
+        byte_col,
+        sink_kind,
+        macro_chain,
+        chain_len
+    );
 }
 
 #endif /* HJFY_CJK */

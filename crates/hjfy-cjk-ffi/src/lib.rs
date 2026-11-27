@@ -387,6 +387,84 @@ pub unsafe extern "C" fn hjfy_prose_trace_record_char(
     }
 }
 
+/// # Safety
+/// All non-null string pointers must be valid for their corresponding lengths.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn hjfy_prose_trace_record_char_v2(
+    file_path: *const c_char,
+    file_path_len: usize,
+    line_no: u32,
+    byte_col: u32,
+    codepoint: u32,
+    is_macro_expansion: u8,
+    mode: u8,
+    is_tt_font: u8,
+    env_name: *const c_char,
+    env_name_len: usize,
+    macro_chain: *const c_char,
+    macro_chain_len: usize,
+) {
+    if file_path.is_null() || file_path_len == 0 {
+        return;
+    }
+    let path_bytes = unsafe { slice::from_raw_parts(file_path as *const u8, file_path_len) };
+    let Ok(path_str) = std::str::from_utf8(path_bytes) else {
+        return;
+    };
+    let env_str = if env_name.is_null() || env_name_len == 0 {
+        ""
+    } else {
+        let b = unsafe { slice::from_raw_parts(env_name as *const u8, env_name_len) };
+        std::str::from_utf8(b).unwrap_or("")
+    };
+    let chain_str = if macro_chain.is_null() || macro_chain_len == 0 {
+        ""
+    } else {
+        let b = unsafe { slice::from_raw_parts(macro_chain as *const u8, macro_chain_len) };
+        std::str::from_utf8(b).unwrap_or("")
+    };
+    hjfy_cjk_core::prose_trace::record_prose_char_v2(
+        path_str,
+        line_no,
+        byte_col,
+        codepoint,
+        is_macro_expansion != 0,
+        mode == 1,
+        is_tt_font != 0,
+        env_str,
+        chain_str,
+    );
+}
+
+/// # Safety
+/// All non-null string pointers must be valid for their corresponding lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hjfy_prose_trace_record_sink(
+    file_path: *const c_char,
+    file_path_len: usize,
+    line_no: u32,
+    byte_col: u32,
+    sink_kind: u8,
+    macro_chain: *const c_char,
+    macro_chain_len: usize,
+) {
+    if file_path.is_null() || file_path_len == 0 {
+        return;
+    }
+    let path_bytes = unsafe { slice::from_raw_parts(file_path as *const u8, file_path_len) };
+    let Ok(path_str) = std::str::from_utf8(path_bytes) else {
+        return;
+    };
+    let chain_str = if macro_chain.is_null() || macro_chain_len == 0 {
+        ""
+    } else {
+        let b = unsafe { slice::from_raw_parts(macro_chain as *const u8, macro_chain_len) };
+        std::str::from_utf8(b).unwrap_or("")
+    };
+    hjfy_cjk_core::prose_trace::record_sink(path_str, line_no, byte_col, sink_kind, chain_str);
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn hjfy_prose_trace_flush() {
     hjfy_cjk_core::prose_trace::flush_prose_trace();
