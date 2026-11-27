@@ -93,6 +93,18 @@ void hjfy_cjk_free_pdf_font(HjfyPdfFontData *data);
 int hjfy_cjk_encode_pdf_string(const uint8_t *raw, size_t len, uint8_t **out_hex, size_t *out_len);
 void hjfy_cjk_free_bytes(uint8_t *ptr, size_t len);
 
+/* 6. Engine-assisted source-span prose tracing (zero overhead when disabled). */
+int  hjfy_prose_trace_enabled(void);
+void hjfy_prose_trace_record_file(const char *file_path, size_t file_path_len);
+void hjfy_prose_trace_record_char(
+    const char *file_path,
+    size_t file_path_len,
+    uint32_t line_no,
+    uint32_t codepoint,
+    uint8_t is_macro_expansion
+);
+void hjfy_prose_trace_flush(void);
+
 #ifdef __cplusplus
 }
 #endif

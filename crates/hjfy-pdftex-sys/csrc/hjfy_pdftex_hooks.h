@@ -405,5 +405,56 @@ static inline void hjfy_write_all_cjk_pdf_fonts(void) {
     }
 }
 
+/* Engine-assisted source-span prose tracing (zero overhead when disabled). */
+static inline void hjfy_trace_resolve_file_line(
+    const char **out_path,
+    size_t *out_len,
+    uint32_t *out_line
+) {
+    integer level = inopen;
+    while (level > 0 && fullsourcefilenamestack[level] == 0) {
+        level--;
+    }
+    if (level <= 0) {
+        *out_path = NULL;
+        *out_len = 0;
+        *out_line = 0;
+        return;
+    }
+    strnumber fn = fullsourcefilenamestack[level];
+    poolpointer a = strstart[fn];
+    poolpointer b = strstart[fn + 1];
+    *out_path = (const char *)&strpool[a];
+    *out_len = (b > a) ? (size_t)(b - a) : 0;
+    *out_line = (uint32_t)((level == inopen) ? line : linestack[level + 1]);
+}
+
+static inline void hjfy_trace_file_open(void) {
+    if (!hjfy_prose_trace_enabled()) {
+        return;
+    }
+    const char *path = NULL;
+    size_t len = 0;
+    uint32_t line_no = 0;
+    hjfy_trace_resolve_file_line(&path, &len, &line_no);
+    if (path != NULL && len > 0) {
+        hjfy_prose_trace_record_file(path, len);
+    }
+}
+
+static inline void hjfy_trace_prose_char(uint32_t cp) {
+    if (!hjfy_prose_trace_enabled()) {
+        return;
+    }
+    const char *path = NULL;
+    size_t len = 0;
+    uint32_t line_no = 0;
+    hjfy_trace_resolve_file_line(&path, &len, &line_no);
+    if (path != NULL && len > 0) {
+        uint8_t is_macro = (curinput.statefield == 0) ? 1 : 0;
+        hjfy_prose_trace_record_char(path, len, line_no, cp, is_macro);
+    }
+}
+
 #endif /* HJFY_CJK */
 #endif /* HJFY_PDFTEX_HOOKS_H */

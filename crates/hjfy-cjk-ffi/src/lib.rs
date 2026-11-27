@@ -338,6 +338,60 @@ unsafe fn c_str_or_empty<'a>(ptr: *const c_char) -> &'a str {
     unsafe { CStr::from_ptr(ptr) }.to_str().unwrap_or("")
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn hjfy_prose_trace_enabled() -> c_int {
+    if hjfy_cjk_core::prose_trace::is_prose_trace_enabled() {
+        1
+    } else {
+        0
+    }
+}
+
+/// # Safety
+/// `file_path` must be valid for `file_path_len` bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hjfy_prose_trace_record_file(
+    file_path: *const c_char,
+    file_path_len: usize,
+) {
+    if file_path.is_null() || file_path_len == 0 {
+        return;
+    }
+    let bytes = unsafe { slice::from_raw_parts(file_path as *const u8, file_path_len) };
+    if let Ok(path_str) = std::str::from_utf8(bytes) {
+        hjfy_cjk_core::prose_trace::record_file_open(path_str);
+    }
+}
+
+/// # Safety
+/// `file_path` must be valid for `file_path_len` bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hjfy_prose_trace_record_char(
+    file_path: *const c_char,
+    file_path_len: usize,
+    line_no: u32,
+    codepoint: u32,
+    is_macro_expansion: u8,
+) {
+    if file_path.is_null() || file_path_len == 0 {
+        return;
+    }
+    let bytes = unsafe { slice::from_raw_parts(file_path as *const u8, file_path_len) };
+    if let Ok(path_str) = std::str::from_utf8(bytes) {
+        hjfy_cjk_core::prose_trace::record_prose_char(
+            path_str,
+            line_no,
+            codepoint,
+            is_macro_expansion != 0,
+        );
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hjfy_prose_trace_flush() {
+    hjfy_cjk_core::prose_trace::flush_prose_trace();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

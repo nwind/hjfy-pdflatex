@@ -214,3 +214,64 @@ def greet():
     assert!(text.contains("你好世界"), "text:\n{text}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_prose_trace_captures_active_lines_macros_and_skips_dead_branches() {
+    let dir = std::env::temp_dir().join("hjfy_e2e_prose_trace");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let tex_path = dir.join("trace_main.tex");
+    let inc_path = dir.join("sub.tex");
+    let trace_path = dir.join("prose_trace.json");
+
+    fs::write(
+        &inc_path,
+        "Included visible prose line.\n\\iffalse\nDead included line.\n\\fi\n",
+    )
+    .unwrap();
+    fs::write(
+        &tex_path,
+        r#"\documentclass{article}
+\newcommand{\mycard}[2]{\textbf{#2}}
+\begin{document}
+Direct prose on line four.
+\iffalse
+Dead branch text on line six should not appear.
+\fi
+\mycard{unused-key}{Macro expanded visible text}
+\input{sub.tex}
+\end{document}
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(bin_path())
+        .current_dir(&dir)
+        .arg(format!("--hjfy-trace-prose={}", trace_path.display()))
+        .arg("-interaction=nonstopmode")
+        .arg("trace_main.tex")
+        .output()
+        .expect("failed to invoke hjfy-pdflatex");
+    assert!(
+        out.status.success(),
+        "hjfy-pdflatex failed:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    let json = fs::read_to_string(&trace_path).expect("trace json should be written");
+    assert!(json.contains("\"schema_version\":1"), "json:\n{json}");
+    assert!(json.contains("\"trace_main.tex\""), "json:\n{json}");
+    assert!(json.contains("\"sub.tex\""), "json:\n{json}");
+    // Line 4: direct prose
+    assert!(json.contains("\"4\":{\"d\":"), "missing line 4:\n{json}");
+    // Line 6: dead \iffalse branch must NOT appear
+    assert!(!json.contains("\"6\":{"), "dead branch line 6 leaked:\n{json}");
+    // Line 8: \mycard macro expansion must appear with m > 0
+    assert!(json.contains("\"8\":{"), "missing macro line 8:\n{json}");
+    assert!(json.contains("Macroexpanded") || json.contains("Macro"), "json:\n{json}");
+    // sub.tex line 1 visible, line 3 dead
+    assert!(json.contains("Included"), "missing sub.tex line 1:\n{json}");
+    assert!(!json.contains("Deadincluded"), "dead sub.tex line leaked:\n{json}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

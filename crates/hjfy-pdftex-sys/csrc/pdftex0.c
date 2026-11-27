@@ -15880,6 +15880,7 @@ startinput ( void )
   .indexfield ]) ;
   sourcefilenamestack [inopen ]= curinput .namefield ;
   fullsourcefilenamestack [inopen ]= makefullnamestring () ;
+  hjfy_trace_file_open () ;
   if ( curinput .namefield == strptr - 1 ) 
   {
     tempstr = searchstring ( curinput .namefield ) ;
@@ -39993,6 +39994,7 @@ maincontrol ( void )
     if ( ( insertsrcspecialauto ) ) 
     appendsrcspecial () ;
   } 
+  hjfy_trace_prose_char ( (uint32_t)curchr ) ;
   if ( curchr >= 0x100 )
   {
     hjfy_append_cjk_char ( (uint32_t)curchr ) ;
@@ -40235,7 +40237,8 @@ maincontrol ( void )
   curr = bchar ;
   ligstack = -268435455L ;
   goto lab110 ;
-  lab101: mains = eqtb [28509 + curchr ].hh .v.RH ;
+  lab101: hjfy_trace_prose_char ( (uint32_t)curchr ) ;
+  mains = eqtb [28509 + curchr ].hh .v.RH ;
   if ( mains == 1000 ) 
   curlist .auxfield .hh .v.LH = 1000 ;
   else if ( mains < 1000 ) 
@@ -40646,6 +40649,7 @@ closefilesandterminate ( void )
   boolean isnames  ;
   integer root, outlines, threads, namestree, dests  ;
   integer xrefoffsetwidth, nameshead, namestail  ;
+  hjfy_prose_trace_flush () ;
   {register integer for_end; k = 0 ;for_end = 15 ; if ( k <= for_end) do 
     if ( writeopen [k ]) 
     aclose ( writefile [k ]) ;

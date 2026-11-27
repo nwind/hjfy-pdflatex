@@ -44,6 +44,8 @@ fn main() -> ExitCode {
             {
                 cjk_cfg.scale = scale;
             }
+        } else if let Some(val) = take_opt(&raw_args, &mut i, "--hjfy-trace-prose") {
+            hjfy_cjk_core::prose_trace::enable_prose_trace(PathBuf::from(val));
         } else {
             if arg.starts_with("-progname") || arg.starts_with("--progname") {
                 has_progname = true;
@@ -63,6 +65,14 @@ fn main() -> ExitCode {
         if !is_info_flag {
             passthrough.insert(1, "-progname=pdflatex".to_owned());
         }
+    }
+
+    // Enable prose tracing from environment if not already enabled via CLI flag.
+    if !hjfy_cjk_core::prose_trace::is_prose_trace_enabled()
+        && let Ok(trace_path) = env::var("HJFY_TRACE_PROSE_OUT")
+        && !trace_path.trim().is_empty()
+    {
+        hjfy_cjk_core::prose_trace::enable_prose_trace(PathBuf::from(trace_path));
     }
 
     // Ensure Kpathsea finds host TeX Live's texmf.cnf even when hjfy-pdflatex is
@@ -86,6 +96,7 @@ fn main() -> ExitCode {
 
     let argc = (c_ptrs.len() - 1) as c_int;
     let status = unsafe { hjfy_pdftex_sys::hjfy_pdftex_main(argc, c_ptrs.as_mut_ptr()) };
+    hjfy_cjk_core::prose_trace::flush_prose_trace();
     ExitCode::from((status & 0xFF) as u8)
 }
 

@@ -8,6 +8,7 @@
 pub mod fonts;
 pub mod kinsoku;
 pub mod pdf_embed;
+pub mod prose_trace;
 pub mod unicode;
 
 use std::sync::Mutex;
