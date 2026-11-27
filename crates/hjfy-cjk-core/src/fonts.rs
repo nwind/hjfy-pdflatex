@@ -205,20 +205,35 @@ pub fn classify_nfss(
     let family = if matches!(fam.as_str(), "cmtt" | "lmtt" | "pcr" | "qcr" | "zi4" | "txtt")
         || fam.contains("tt")
         || fam.contains("mono")
+        || fam.contains("inconsolata")
+        || fam.contains("sourcecode")
         || tf.contains("tt")
         || tf.contains("pcr")
         || tf.contains("mono")
+        || tf.contains("zi4")
     {
         CjkFamily::Mono
     } else if matches!(
         fam.as_str(),
-        "cmss" | "lmss" | "phv" | "qhv" | "pag" | "txss" | "sf"
+        "cmss" | "lmss" | "phv" | "qhv" | "pag" | "txss" | "sf" | "ugq"
     ) || fam.contains("ss")
         || fam.contains("sf")
         || fam.contains("sans")
+        || fam.contains("biolinum")
+        || fam.contains("helvet")
+        || fam.contains("cabin")
+        || fam.contains("lato")
+        || fam.contains("roboto")
+        || fam.contains("fira")
+        || fam.contains("inter")
+        || fam.contains("iwona")
+        || fam.contains("kurier")
         || tf.starts_with("cmss")
         || tf.starts_with("phv")
+        || tf.starts_with("qhv")
         || tf.contains("lmss")
+        || tf.contains("biolinum")
+        || tf.contains("sans")
     {
         CjkFamily::Sans
     } else {

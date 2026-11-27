@@ -40000,7 +40000,7 @@ maincontrol ( void )
     hjfy_append_cjk_char ( (uint32_t)curchr ) ;
     goto lab60 ;
   }
-  hjfy_maybe_insert_cjk_to_latin_glue () ;
+  hjfy_maybe_insert_cjk_to_latin_glue ( (uint32_t)curchr ) ;
   mains = eqtb [28509 + curchr ].hh .v.RH ;
   if ( mains == 1000 ) 
   curlist .auxfield .hh .v.LH = 1000 ;

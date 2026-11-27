@@ -198,6 +198,13 @@ static inline halfword hjfy_make_cjk_node(uint32_t cp, scaled *out_fsize) {
     return p;
 }
 
+/* Only insert automatic CJK-Latin glue adjacent to ASCII alphanumerics (not punctuation/dashes/quotes). */
+static inline int hjfy_is_latin_alnum(uint32_t ch) {
+    return (ch >= '0' && ch <= '9')
+        || (ch >= 'A' && ch <= 'Z')
+        || (ch >= 'a' && ch <= 'z');
+}
+
 /* Append a CJK character node to curlist in horizontal mode (called from maincontrol lab70). */
 static inline void hjfy_append_cjk_char(uint32_t cp) {
     scaled fsize = 10 * 65536;
@@ -212,7 +219,8 @@ static inline void hjfy_append_cjk_char(uint32_t cp) {
         hjfy_cjk_inter_glue(HJFY_NODE_CP(tail), cp, fsize, &bg);
         hjfy_append_break_glue(&bg);
     } else if (tail != curlist.headfield &&
-               (tail >= himemmin || (zmem[tail].hh.b0 == 9 /* math_node */))) {
+               ((tail >= himemmin && hjfy_is_latin_alnum((uint32_t)zmem[tail].hh.b1))
+                || (zmem[tail].hh.b0 == 9 /* math_node */))) {
         HjfyBreakGlue bg;
         hjfy_cjk_latin_glue(cp, 0, fsize, &bg);
         hjfy_append_break_glue(&bg);
@@ -238,9 +246,9 @@ static inline void hjfy_append_cjk_math(uint32_t cp) {
 }
 
 /* Called right before a Latin char is appended in lab70: if tail is CJK, insert CJK->Latin glue. */
-static inline void hjfy_maybe_insert_cjk_to_latin_glue(void) {
+static inline void hjfy_maybe_insert_cjk_to_latin_glue(uint32_t next_ch) {
     halfword tail = curlist.tailfield;
-    if (HJFY_NODE_IS_CJK(tail)) {
+    if (HJFY_NODE_IS_CJK(tail) && hjfy_is_latin_alnum(next_ch)) {
         internalfontnumber f = zeqtb[27689].hh.v.RH;
         scaled fsize = (f > 0) ? fontsize[f] : (10 * 65536);
         HjfyBreakGlue bg;
