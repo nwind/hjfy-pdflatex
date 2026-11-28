@@ -201,9 +201,15 @@ impl ProseTracer {
         }
 
         if !macro_chain.is_empty() {
+            let mut seen: [&str; 8] = [""; 8];
+            let mut seen_len = 0usize;
             for mname in macro_chain.split('|') {
-                if !is_trackable_public_macro(mname) {
+                if !is_trackable_public_macro(mname) || seen[..seen_len].contains(&mname) {
                     continue;
+                }
+                if seen_len < seen.len() {
+                    seen[seen_len] = mname;
+                    seen_len += 1;
                 }
                 if !self.macros.contains_key(mname) && self.macros.len() >= MAX_MACROS_RECORDED {
                     continue;
@@ -251,9 +257,15 @@ impl ProseTracer {
         line_entry.add_sink(byte_col, kind_ch);
 
         if !macro_chain.is_empty() {
+            let mut seen: [&str; 8] = [""; 8];
+            let mut seen_len = 0usize;
             for mname in macro_chain.split('|') {
-                if !is_trackable_public_macro(mname) {
+                if !is_trackable_public_macro(mname) || seen[..seen_len].contains(&mname) {
                     continue;
+                }
+                if seen_len < seen.len() {
+                    seen[seen_len] = mname;
+                    seen_len += 1;
                 }
                 if !self.macros.contains_key(mname) && self.macros.len() >= MAX_MACROS_RECORDED {
                     continue;

@@ -487,6 +487,21 @@ static inline int hjfy_trace_append_macro_cs(halfword cs, char *buf, size_t *pos
         return 0;
     }
     size_t nlen = (size_t)(b - a);
+    if (nlen == 0 || nlen > 56) {
+        return 0;
+    }
+    /* Normalize LaTeX3/xparse worker csnames (`\foo code`) and LaTeX2e
+     * `\DeclareRobustCommand` worker csnames (`\foo `) back to `foo`. */
+    if (nlen > 5
+        && strpool[a + (poolpointer)(nlen - 5)] == ' '
+        && strpool[a + (poolpointer)(nlen - 4)] == 'c'
+        && strpool[a + (poolpointer)(nlen - 3)] == 'o'
+        && strpool[a + (poolpointer)(nlen - 2)] == 'd'
+        && strpool[a + (poolpointer)(nlen - 1)] == 'e') {
+        nlen -= 5;
+    } else if (nlen > 1 && strpool[a + (poolpointer)(nlen - 1)] == ' ') {
+        nlen -= 1;
+    }
     if (nlen == 0 || nlen > 48) {
         return 0;
     }
@@ -518,14 +533,14 @@ static inline size_t hjfy_trace_collect_macro_chain(integer file_idx, char *buf,
     }
     size_t pos = 0;
     int added = 0;
-    for (integer k = file_idx + 1; k < inputptr && added < 6; ++k) {
+    for (integer k = file_idx + 1; k < inputptr && added < 8; ++k) {
         if (inputstack[k].statefield == 0 && inputstack[k].indexfield == 5) {
             if (hjfy_trace_append_macro_cs(inputstack[k].namefield, buf, &pos, cap)) {
                 added++;
             }
         }
     }
-    if (added < 6 && curinput.statefield == 0 && curinput.indexfield == 5) {
+    if (added < 8 && curinput.statefield == 0 && curinput.indexfield == 5) {
         hjfy_trace_append_macro_cs(curinput.namefield, buf, &pos, cap);
     }
     return pos;

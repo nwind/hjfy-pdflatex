@@ -309,3 +309,68 @@ Dead table caption text.
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_prose_trace_normalizes_robust_and_xparse_macros() {
+    let dir = std::env::temp_dir().join("hjfy_e2e_prose_trace_robust");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let tex_path = dir.join("robust_main.tex");
+    let trace_path = dir.join("prose_trace.json");
+
+    fs::write(
+        &tex_path,
+        r#"\documentclass{article}
+\usepackage{xcolor}
+\newcommand{\showdelete}{1}
+\DeclareRobustCommand{\myadd}[1]{%
+  \if\showdelete0%
+    {\begingroup\color{blue}#1\endgroup}%
+  \else%
+    {#1}%
+  \fi%
+}
+\DeclareRobustCommand{\mydel}[1]{%
+  \if\showdelete0%
+    {\begingroup\color{red}#1\endgroup}%
+  \fi%
+}
+\NewDocumentCommand{\myrev}{m}{\begingroup\color{blue}#1\endgroup}
+\begin{document}
+\myadd{Robust macro emitted visible prose.}
+\mydel{Hidden deleted prose should emit nothing.}
+\myrev{Modern xparse macro emitted visible prose.}
+\end{document}
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(bin_path())
+        .current_dir(&dir)
+        .arg(format!("--hjfy-trace-prose={}", trace_path.display()))
+        .arg("-interaction=nonstopmode")
+        .arg("robust_main.tex")
+        .output()
+        .expect("failed to invoke hjfy-pdflatex");
+    assert!(
+        out.status.success(),
+        "hjfy-pdflatex failed:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    let json = fs::read_to_string(&trace_path).expect("trace json should be written");
+    assert!(
+        json.contains("\"myadd\":{\"prose_chars\":") && !json.contains("\"myadd\":{\"prose_chars\":0"),
+        "expected DeclareRobustCommand \\myadd prose evidence:\n{json}"
+    );
+    assert!(
+        json.contains("\"myrev\":{\"prose_chars\":") && !json.contains("\"myrev\":{\"prose_chars\":0"),
+        "expected NewDocumentCommand \\myrev prose evidence:\n{json}"
+    );
+    assert!(
+        !json.contains("Hiddendeleted"),
+        "hidden \\mydel branch should not emit prose:\n{json}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
