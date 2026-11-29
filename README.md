@@ -87,6 +87,7 @@ All options can be passed via CLI flags or environment variables:
 | `--cjk-italic <path>` | `HJFY_CJK_ITALIC` | Italic/Kaiti CJK font (otherwise uses FakeSlant) |
 
 
+
 ## License
 
 GPL-2.0-or-later (matching upstream `pdfTeX`).

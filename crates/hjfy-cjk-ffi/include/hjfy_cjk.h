@@ -138,6 +138,27 @@ void hjfy_prose_trace_record_sink(
 );
 void hjfy_prose_trace_flush(void);
 
+/* 7. Streaming plain-text prose dumper (zero overhead when disabled). */
+typedef enum {
+    HJFY_PROSE_BOUNDARY_SPACE = 1,
+    HJFY_PROSE_BOUNDARY_MATH  = 2,
+    HJFY_PROSE_BOUNDARY_PAR   = 3
+} HjfyProseBoundary;
+
+int  hjfy_prose_dump_enabled(void);
+void hjfy_prose_dump_record_char(
+    const char *file_path,
+    size_t file_path_len,
+    uint32_t line_no,
+    uint32_t codepoint,
+    uint8_t mode,
+    uint8_t is_tt_font,
+    const char *env_name,
+    size_t env_name_len
+);
+void hjfy_prose_dump_record_boundary(uint8_t kind);
+void hjfy_prose_dump_flush(void);
+
 #ifdef __cplusplus
 }
 #endif

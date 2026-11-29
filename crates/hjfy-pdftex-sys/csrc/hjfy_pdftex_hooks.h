@@ -570,7 +570,9 @@ static inline void hjfy_trace_file_open(void) {
 }
 
 static inline void hjfy_trace_prose_char(uint32_t cp) {
-    if (!hjfy_prose_trace_enabled()) {
+    int trace_on = hjfy_prose_trace_enabled();
+    int dump_on = hjfy_prose_dump_enabled();
+    if (!trace_on && !dump_on) {
         return;
     }
     const char *path = NULL;
@@ -582,7 +584,6 @@ static inline void hjfy_trace_prose_char(uint32_t cp) {
     if (path == NULL || len == 0 || path[0] == '/') {
         return;
     }
-    uint8_t is_macro = (curinput.statefield == 0) ? 1 : 0;
     int abs_mode = curlist.modefield < 0 ? -curlist.modefield : curlist.modefield;
     uint8_t mode = (abs_mode == 209) ? (uint8_t)HJFY_TRACE_MODE_MATH : (uint8_t)HJFY_TRACE_MODE_TEXT;
 
@@ -591,24 +592,47 @@ static inline void hjfy_trace_prose_char(uint32_t cp) {
     char nfss_fam[32];
     hjfy_read_nfss_macro("f@family", nfss_fam, sizeof(nfss_fam));
     uint8_t is_tt = (uint8_t)hjfy_trace_is_tt_family(nfss_fam);
+    size_t env_len = strlen(env_name);
 
-    char macro_chain[256];
-    size_t chain_len = hjfy_trace_collect_macro_chain(file_idx, macro_chain, sizeof(macro_chain));
+    if (trace_on) {
+        uint8_t is_macro = (curinput.statefield == 0) ? 1 : 0;
+        char macro_chain[256];
+        size_t chain_len = hjfy_trace_collect_macro_chain(file_idx, macro_chain, sizeof(macro_chain));
 
-    hjfy_prose_trace_record_char_v2(
-        path,
-        len,
-        line_no,
-        byte_col,
-        cp,
-        is_macro,
-        mode,
-        is_tt,
-        env_name,
-        strlen(env_name),
-        macro_chain,
-        chain_len
-    );
+        hjfy_prose_trace_record_char_v2(
+            path,
+            len,
+            line_no,
+            byte_col,
+            cp,
+            is_macro,
+            mode,
+            is_tt,
+            env_name,
+            env_len,
+            macro_chain,
+            chain_len
+        );
+    }
+    if (dump_on) {
+        hjfy_prose_dump_record_char(
+            path,
+            len,
+            line_no,
+            cp,
+            mode,
+            is_tt,
+            env_name,
+            env_len
+        );
+    }
+}
+
+static inline void hjfy_dump_boundary(uint8_t kind) {
+    if (!hjfy_prose_dump_enabled()) {
+        return;
+    }
+    hjfy_prose_dump_record_boundary(kind);
 }
 
 static inline void hjfy_trace_sink(uint8_t sink_kind) {

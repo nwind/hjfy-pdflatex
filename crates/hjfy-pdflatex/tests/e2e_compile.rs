@@ -374,3 +374,88 @@ fn e2e_prose_trace_normalizes_robust_and_xparse_macros() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_prose_dump_emits_spaced_text_math_markers_macros_and_filters_code() {
+    let dir = std::env::temp_dir().join("hjfy_e2e_prose_dump");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let tex_path = dir.join("dump_main.tex");
+    let inc_path = dir.join("sec_intro.tex");
+    let dump_path = dir.join("prose_dump.jsonl");
+
+    fs::write(
+        &inc_path,
+        "We evaluate \\ours{} on efficient workflow benchmarks with $N = 1024$ tokens.\n",
+    )
+    .unwrap();
+    fs::write(
+        &tex_path,
+        r#"\documentclass{article}
+\newcommand{\ours}{FlashAttention}
+\begin{document}
+\begin{abstract}
+We propose \ours{} for Low-Rank Adaptation (LoRA) in Schr\"odinger systems.
+\end{abstract}
+\section{Introduction}
+Use \texttt{internal\_debug\_fn} only when debugging; see \input{sec_intro.tex}
+\iffalse
+Dead branch SecretPhrase should never be dumped.
+\fi
+\begin{verbatim}
+VerbatimSecretToken = 42
+\end{verbatim}
+\end{document}
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(bin_path())
+        .current_dir(&dir)
+        .arg("-draftmode")
+        .arg("-interaction=nonstopmode")
+        .arg(format!("--hjfy-dump-prose={}", dump_path.display()))
+        .arg("dump_main.tex")
+        .output()
+        .expect("failed to invoke hjfy-pdflatex");
+    assert!(
+        out.status.success(),
+        "hjfy-pdflatex failed:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    // -draftmode should skip writing a PDF while still dumping prose.
+    assert!(!dir.join("dump_main.pdf").exists());
+
+    let jsonl = fs::read_to_string(&dump_path).expect("prose dump jsonl should be written");
+    assert!(
+        jsonl.contains("We propose FlashAttention for Low-Rank Adaptation (LoRA) in Schrodinger systems."),
+        "missing expected abstract text:\n{jsonl}"
+    );
+    assert!(
+        jsonl.contains("\"env\":\"abstract\""),
+        "missing abstract env:\n{jsonl}"
+    );
+    assert!(
+        jsonl.contains("\"file\":\"sec_intro.tex\""),
+        "missing included file tag:\n{jsonl}"
+    );
+    assert!(
+        jsonl.contains("We evaluate FlashAttention on efficient workflow benchmarks with <MATH> tokens."),
+        "missing expected included prose with <MATH>:\n{jsonl}"
+    );
+    assert!(
+        !jsonl.contains("internal_debug_fn"),
+        "\\texttt identifier should be filtered:\n{jsonl}"
+    );
+    assert!(
+        !jsonl.contains("SecretPhrase"),
+        "dead \\iffalse branch leaked:\n{jsonl}"
+    );
+    assert!(
+        !jsonl.contains("VerbatimSecretToken"),
+        "verbatim environment leaked:\n{jsonl}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

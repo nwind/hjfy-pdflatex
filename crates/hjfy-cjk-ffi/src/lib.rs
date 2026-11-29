@@ -470,6 +470,62 @@ pub extern "C" fn hjfy_prose_trace_flush() {
     hjfy_cjk_core::prose_trace::flush_prose_trace();
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn hjfy_prose_dump_enabled() -> c_int {
+    if hjfy_cjk_core::prose_dump::is_prose_dump_enabled() {
+        1
+    } else {
+        0
+    }
+}
+
+/// # Safety
+/// All non-null string pointers must be valid for their corresponding lengths.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn hjfy_prose_dump_record_char(
+    file_path: *const c_char,
+    file_path_len: usize,
+    line_no: u32,
+    codepoint: u32,
+    mode: u8,
+    is_tt_font: u8,
+    env_name: *const c_char,
+    env_name_len: usize,
+) {
+    if file_path.is_null() || file_path_len == 0 {
+        return;
+    }
+    let path_bytes = unsafe { slice::from_raw_parts(file_path as *const u8, file_path_len) };
+    let Ok(path_str) = std::str::from_utf8(path_bytes) else {
+        return;
+    };
+    let env_str = if env_name.is_null() || env_name_len == 0 {
+        ""
+    } else {
+        let b = unsafe { slice::from_raw_parts(env_name as *const u8, env_name_len) };
+        std::str::from_utf8(b).unwrap_or("")
+    };
+    hjfy_cjk_core::prose_dump::record_dump_char(
+        path_str,
+        line_no,
+        codepoint,
+        mode == 1,
+        is_tt_font != 0,
+        env_str,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hjfy_prose_dump_record_boundary(kind: u8) {
+    hjfy_cjk_core::prose_dump::record_dump_boundary(kind);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hjfy_prose_dump_flush() {
+    hjfy_cjk_core::prose_dump::flush_prose_dump();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -632,6 +632,10 @@ error ( void )
   {
     if ( ( haltingonerrorp ) ) 
     {
+#ifdef HJFY_CJK
+      hjfy_prose_trace_flush () ;
+      hjfy_prose_dump_flush () ;
+#endif
       fflush ( stdout ) ;
       readyalready = 0 ;
       if ( ( history != 0 ) && ( history != 1 ) ) 
@@ -33199,6 +33203,9 @@ appspace ( void )
 {
   appspace_regmem 
   halfword q  ;
+#ifdef HJFY_CJK
+  hjfy_dump_boundary ( HJFY_PROSE_BOUNDARY_SPACE ) ;
+#endif
   if ( ( curlist .auxfield .hh .v.LH >= 2000 ) && ( eqtb [26641 ].hh .v.RH 
   != membot ) ) 
   q = newparamglue ( 13 ) ;
@@ -33361,6 +33368,10 @@ appendglue ( void )
     mem [curlist .tailfield ].hh .v.RH = newglue ( curval ) ;
     curlist .tailfield = mem [curlist .tailfield ].hh .v.RH ;
   } 
+#ifdef HJFY_CJK
+  if ( ( curlist .modefield == 105 || curlist .modefield == -105 ) && ( s <= 2 || ( s == 4 && mem [curval + 1 ].cint >= 131072 ) ) )
+    hjfy_dump_boundary ( HJFY_PROSE_BOUNDARY_SPACE ) ;
+#endif
   if ( s >= 4 ) 
   {
     decr ( mem [curval ].hh .v.RH ) ;
@@ -34014,6 +34025,9 @@ endgraf ( void )
   endgraf_regmem 
   if ( curlist .modefield == 105 ) 
   {
+#ifdef HJFY_CJK
+    hjfy_dump_boundary ( HJFY_PROSE_BOUNDARY_PAR ) ;
+#endif
     if ( curlist .headfield == curlist .tailfield ) 
     popnest () ;
     else linebreak ( false ) ;
@@ -34641,6 +34655,10 @@ void
 doendv ( void ) 
 {
   doendv_regmem 
+#ifdef HJFY_CJK
+  if ( curlist .modefield == 105 || curlist .modefield == -105 )
+    hjfy_dump_boundary ( HJFY_PROSE_BOUNDARY_PAR ) ;
+#endif
   baseptr = inputptr ;
   inputstack [baseptr ]= curinput ;
   while ( ( inputstack [baseptr ].indexfield != 2 ) && ( inputstack [
@@ -35067,6 +35085,9 @@ initmath ( void )
   integer n  ;
   scaled v  ;
   scaled d  ;
+#ifdef HJFY_CJK
+  hjfy_dump_boundary ( HJFY_PROSE_BOUNDARY_MATH ) ;
+#endif
   gettoken () ;
   if ( ( curcmd == 3 ) && ( curlist .modefield > 0 ) ) 
   {
@@ -36010,6 +36031,9 @@ aftermath ( void )
   halfword t  ;
   halfword pret  ;
   halfword j  ;
+#ifdef HJFY_CJK
+  hjfy_dump_boundary ( HJFY_PROSE_BOUNDARY_MATH ) ;
+#endif
   danger = false ;
   if ( curlist .modefield == 209 ) 
   j = curlist .eTeXauxfield ;
@@ -40581,7 +40605,12 @@ maincontrol ( void )
   } 
   else curr = mem [ligstack ].hh.b1 ;
   goto lab110 ;
-  lab120: if ( eqtb [26640 ].hh .v.RH == membot ) 
+  lab120:
+#ifdef HJFY_CJK
+  if ( curlist .modefield == 105 || curlist .modefield == -105 )
+    hjfy_dump_boundary ( HJFY_PROSE_BOUNDARY_SPACE ) ;
+#endif
+  if ( eqtb [26640 ].hh .v.RH == membot ) 
   {
     {
       mainp = fontglue [eqtb [27689 ].hh .v.RH ];
@@ -40656,6 +40685,7 @@ closefilesandterminate ( void )
   integer root, outlines, threads, namestree, dests  ;
   integer xrefoffsetwidth, nameshead, namestail  ;
   hjfy_prose_trace_flush () ;
+  hjfy_prose_dump_flush () ;
   {register integer for_end; k = 0 ;for_end = 15 ; if ( k <= for_end) do 
     if ( writeopen [k ]) 
     aclose ( writefile [k ]) ;
