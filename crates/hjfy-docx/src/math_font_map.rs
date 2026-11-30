@@ -96,7 +96,17 @@ pub fn decode_math_char(tex_font_name: &str, code: u8, fam: u8) -> DecodedMathCh
         };
     }
 
-    // 4. Math extension font (OMX: cmex, lmex, txex, ntxex, mathex)
+    // 3c. newtxmath lettersA (`txmiaX`, `ntxmia`, `nxlmia`, `z*mia`): must run BEFORE OML (`mi`)!
+    if lower.contains("mia")
+        && let Some((s, var)) = decode_txmia(code)
+    {
+        return DecodedMathChar {
+            text: s.to_owned(),
+            variant: var,
+        };
+    }
+
+    // 4. Math extension font (OMX: cmex, lmex, txex, ntxex, ntxexx, mathex)
     if lower.contains("ex")
         && (lower.contains("cm")
             || lower.contains("lm")
@@ -111,7 +121,7 @@ pub fn decode_math_char(tex_font_name: &str, code: u8, fam: u8) -> DecodedMathCh
         };
     }
 
-    // 5. Math symbol font (OMS: cmsy, lmsy, txsy, ntxsy, cmbsy, zpsy)
+    // 5. Math symbol font (OMS / newtx LMS: cmsy, lmsy, txsy, txsys, ntxsy, cmbsy, zpsy)
     if (lower.contains("sy") || lower.contains("zpsy") || fam == 2)
         && let Some((s, var)) = decode_oms(code)
     {
@@ -141,13 +151,20 @@ pub fn decode_math_char(tex_font_name: &str, code: u8, fam: u8) -> DecodedMathCh
     }
 
     // 7. Operator / Roman / Bold / Sans / Mono math fonts (fam 0 or explicit math alphabets)
-    let variant = if lower.contains("bx") || lower.contains("bf") || lower.contains("bold") {
+    let variant = if lower.contains("bx") || lower.contains("bf") || lower.contains("bold") || lower.contains("brm") {
         MathVariant::Bold
-    } else if lower.contains("tt") || lower.contains("pcr") {
+    } else if lower.contains("tt") || lower.contains("pcr") || lower.contains("zi4") {
         MathVariant::Monospace
-    } else if lower.contains("ss") || lower.contains("sf") || lower.contains("phv") {
+    } else if lower.contains("cmss") || lower.contains("lmss") || lower.contains("ecss") || lower.contains("sf") || lower.contains("phv") {
         MathVariant::SansSerif
-    } else if lower.contains("ti") || lower.contains("it") || lower.contains("sl") {
+    } else if lower.contains("cmti")
+        || lower.contains("cmsl")
+        || lower.contains("ecti")
+        || lower.contains("lmti")
+        || lower.contains("italic")
+        || lower.contains("-it")
+        || lower.ends_with("ti")
+    {
         MathVariant::Italic
     } else {
         MathVariant::Plain
@@ -432,12 +449,102 @@ fn decode_oms(c: u8) -> Option<(&'static str, MathVariant)> {
         0x7D => "♢",
         0x7E => "♡",
         0x7F => "♠",
+        // newtxmath LMS (`ntxsy` / `txsys`) extended slots >= 0x80
+        0x98 => "∏",
+        0x99 => "∑",
+        0x9A => "∄",
+        0x9B | 0x9C => "∅",
+        0x9D => "/",
+        0xB9 => "(",
+        0xBA => ")",
+        0xBB => "[",
+        0xBC => "]",
+        0xC9 => "⟦",
+        0xCA => "⟧",
+        0xCF => "+",
+        0xD7 => "{",
+        0xD8 => "}",
         _ => return None,
     };
     Some((s, MathVariant::Plain))
 }
 
-/// OMX encoding (`cmex`, `lmex`, `txex`).
+/// newtxmath `lettersA` (`txmiaX`, `ntxmia`) symbol & upright Greek/Blackboard table.
+fn decode_txmia(c: u8) -> Option<(&'static str, MathVariant)> {
+    if (132..=157).contains(&c) {
+        return Some((ascii_letter(b'A' + (c - 132)), MathVariant::DoubleStruck));
+    }
+    if (158..=183).contains(&c) {
+        return Some((ascii_letter(b'a' + (c - 158)), MathVariant::DoubleStruck));
+    }
+    if (193..=218).contains(&c) {
+        return Some((ascii_letter(b'A' + (c - 193)), MathVariant::DoubleStruck));
+    }
+    if (225..=250).contains(&c) {
+        return Some((ascii_letter(b'a' + (c - 225)), MathVariant::DoubleStruck));
+    }
+    let s = match c {
+        0 => "Γ",
+        1 => "Δ",
+        2 => "Θ",
+        3 => "Λ",
+        4 => "Ξ",
+        5 => "Π",
+        6 => "Σ",
+        7 => "Υ",
+        8 => "Φ",
+        9 => "Ψ",
+        10 => "Ω",
+        11 => "α",
+        12 => "β",
+        13 => "γ",
+        14 => "δ",
+        15 => "ϵ",
+        16 => "ζ",
+        17 => "η",
+        18 => "θ",
+        19 => "ι",
+        20 => "κ",
+        21 => "λ",
+        22 => "μ",
+        23 | 40 => "ν",
+        24 => "ξ",
+        25 => "π",
+        26 => "ρ",
+        27 => "σ",
+        28 => "τ",
+        29 => "υ",
+        30 => "ϕ",
+        31 => "χ",
+        32 => "ψ",
+        33 => "ω",
+        34 => "ε",
+        35 => "ϑ",
+        36 => "ϖ",
+        37 => "ϱ",
+        38 => "ς",
+        39 => "φ",
+        41 | 42 => "ϰ",
+        43 => "∇",
+        44 | 54 => "⊄",
+        45 | 55 => "⊅",
+        46 | 56 => "∉",
+        47 | 57 => "∌",
+        58 => "≔",
+        59 => "≕",
+        60 => "≠",
+        61 => "=",
+        64 => "∂",
+        91 => "∀",
+        92 => "∃",
+        93 => "∄",
+        94 => "∅",
+        _ => return None,
+    };
+    Some((s, MathVariant::Plain))
+}
+
+/// OMX / newtx LMX encoding (`cmex`, `lmex`, `txex`, `ntxexx`).
 fn decode_omx(c: u8) -> Option<&'static str> {
     let s = match c {
         0x00 | 0x10 | 0x12 | 0x20 | 0x30 => "(",
@@ -456,20 +563,20 @@ fn decode_omx(c: u8) -> Option<&'static str> {
         0x0D | 0x3D => "‖",
         0x0E | 0x1E | 0x2C => "/",
         0x0F | 0x1F | 0x2D => "∖",
-        0x46 | 0x47 => "⊔",
-        0x48 | 0x49 => "∮",
-        0x4A | 0x4B => "⨀",
-        0x4C | 0x4D => "⨁",
-        0x4E | 0x4F => "⨂",
-        0x50 | 0x58 => "∑",
-        0x51 | 0x59 => "∏",
-        0x52 | 0x5A => "∫",
-        0x53 | 0x5B => "⋃",
-        0x54 | 0x5C => "⋂",
-        0x55 | 0x5D => "⨄",
-        0x56 | 0x5E => "⋀",
-        0x57 | 0x5F => "⋁",
-        0x60 | 0x61 => "∐",
+        0x46 | 0x47 | 0xC3 => "⊔",
+        0x48 | 0x49 | 0x96 => "∮",
+        0x4A | 0x4B | 0xC7 => "⨀",
+        0x4C | 0x4D | 0xC9 => "⨁",
+        0x4E | 0x4F | 0xCB => "⨂",
+        0x50 | 0x58 | 0xCD => "∑",
+        0x51 | 0x59 | 0xCE => "∏",
+        0x52 | 0x5A | 0x98 => "∫",
+        0x53 | 0x5B | 0xD0 => "⋃",
+        0x54 | 0x5C | 0xD1 => "⋂",
+        0x55 | 0x5D | 0xD2 => "⨄",
+        0x56 | 0x5E | 0xD3 => "⋀",
+        0x57 | 0x5F | 0xD4 => "⋁",
+        0x60 | 0x61 | 0xDD => "∐",
         0x70..=0x74 => "√",
         _ => return None,
     };

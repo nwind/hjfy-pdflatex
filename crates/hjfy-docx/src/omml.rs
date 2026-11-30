@@ -96,6 +96,18 @@ fn emit_nodes(
 ) {
     let mut i = 0;
     while i < nodes.len() {
+        // Fuse TeX `\not` (cmsy 0x36 = "̸" or "/") + relation symbol into canonical Unicode
+        // negated relation (≠, ∉, ⊄, ⊈, ≢, ≁, ≉, ≮, ≯, ≰, ≱).
+        if i + 1 < nodes.len()
+            && let MathNode::Symbol { text: ref neg, .. } = nodes[i]
+            && neg == "\u{0338}"
+            && let MathNode::Symbol { text: ref rel, .. } = nodes[i + 1]
+            && let Some(fused) = fuse_not_relation(rel)
+        {
+            emit_math_run(out, fused, MathVariant::Plain);
+            i += 2;
+            continue;
+        }
         // Check for n-ary operator with optional scripts followed by integrand/summand
         if let Some(consumed) = try_emit_nary(out, &nodes[i..], is_display, arena) {
             i += consumed;
@@ -103,6 +115,30 @@ fn emit_nodes(
         }
         emit_node(out, &nodes[i], is_display, arena);
         i += 1;
+    }
+}
+
+fn fuse_not_relation(rel: &str) -> Option<&'static str> {
+    match rel {
+        "=" => Some("≠"),
+        "∈" => Some("∉"),
+        "∋" => Some("∌"),
+        "⊂" => Some("⊄"),
+        "⊃" => Some("⊅"),
+        "⊆" => Some("⊈"),
+        "⊇" => Some("⊉"),
+        "≡" => Some("≢"),
+        "∼" => Some("≁"),
+        "≈" => Some("≉"),
+        "≃" => Some("≄"),
+        "≅" => Some("≇"),
+        "<" => Some("≮"),
+        ">" => Some("≯"),
+        "≤" => Some("≰"),
+        "≥" => Some("≱"),
+        "∣" | "|" => Some("∤"),
+        "∥" => Some("∦"),
+        _ => None,
     }
 }
 

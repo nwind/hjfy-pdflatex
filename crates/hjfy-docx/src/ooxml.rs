@@ -418,11 +418,28 @@ fn compute_full_width_flags(blocks: &[&CommittedBlock], arena: &DocumentArena) -
         }
     }
 
-    // 2. Any later full-width figure* (`width > 280pt`) + its immediately following Caption
+    // 2. Any later full-width figure* (`width > 280pt`) or wide table* (`>= 9` cols) + its Caption
     let mut k = i;
     while k < n {
         if block_has_full_width_image(blocks[k], arena) {
             full[k] = true;
+            if k + 1 < n
+                && let CommittedBlock::Paragraph(cpid) = blocks[k + 1]
+                && arena.paragraphs.get(cpid).is_some_and(|p| p.role == BlockRole::Caption)
+            {
+                full[k + 1] = true;
+                k += 2;
+                continue;
+            }
+        } else if block_is_wide_table(blocks[k], arena) {
+            full[k] = true;
+            // Table captions typically precede the table in ACM/IEEE/ACL
+            if k > i
+                && let CommittedBlock::Paragraph(cpid) = blocks[k - 1]
+                && arena.paragraphs.get(cpid).is_some_and(|p| p.role == BlockRole::Caption)
+            {
+                full[k - 1] = true;
+            }
             if k + 1 < n
                 && let CommittedBlock::Paragraph(cpid) = blocks[k + 1]
                 && arena.paragraphs.get(cpid).is_some_and(|p| p.role == BlockRole::Caption)
@@ -436,6 +453,53 @@ fn compute_full_width_flags(blocks: &[&CommittedBlock], arena: &DocumentArena) -
     }
 
     full
+}
+
+fn block_is_wide_table(block: &CommittedBlock, arena: &DocumentArena) -> bool {
+    let CommittedBlock::Table(tid) = block else {
+        return false;
+    };
+    let Some(tbl) = arena.tables.get(tid) else {
+        return false;
+    };
+    if tbl.is_math_align || is_author_layout_table(tbl) {
+        return false;
+    }
+    let max_cols = tbl
+        .rows
+        .iter()
+        .map(|r| r.cells.iter().map(|c| c.colspan.max(1) as usize).sum::<usize>())
+        .max()
+        .unwrap_or(0);
+    if max_cols >= 9 {
+        return true;
+    }
+    if max_cols >= 7 {
+        let max_row_chars = tbl
+            .rows
+            .iter()
+            .map(|r| {
+                r.cells
+                    .iter()
+                    .map(|c| {
+                        c.block_handles
+                            .iter()
+                            .filter_map(|&(kind, hid)| {
+                                if kind == ANCHOR_PAR {
+                                    arena.paragraphs.get(&hid).map(|p| p.plain_text().trim().chars().count())
+                                } else {
+                                    None
+                                }
+                            })
+                            .sum::<usize>()
+                    })
+                    .sum::<usize>()
+            })
+            .max()
+            .unwrap_or(0);
+        return max_row_chars >= 55;
+    }
+    false
 }
 
 fn is_author_layout_table(tbl: &CapturedTable) -> bool {
@@ -916,15 +980,18 @@ fn emit_table_or_math_align(
         }
     }
 
-    let total_width_dxa: usize = if in_narrow_col { 4680 } else { 9026 };
+    let total_width_dxa: usize = if in_narrow_col { 4680 } else { 9360 };
+    let min_col_dxa: usize = if max_cols >= 11 { 260 } else { 360 };
     let weight_sum: usize = col_weights.iter().sum::<usize>().max(1);
     let col_widths: Vec<usize> = col_weights
         .iter()
-        .map(|&w| ((total_width_dxa * w) / weight_sum).max(360))
+        .map(|&w| ((total_width_dxa * w) / weight_sum).max(min_col_dxa))
         .collect();
 
-    // Compact table font size so 6-8 column tables never wrap mid-word inside 2-column layouts
-    let cell_font_half_pt = if in_narrow_col && max_cols >= 6 {
+    // Compact table font size so wide benchmark tables fit cleanly without mid-word breaks
+    let cell_font_half_pt = if max_cols >= 12 {
+        Some(13) // 6.5pt for ultra-wide 12+ col benchmark tables
+    } else if (in_narrow_col && max_cols >= 6) || max_cols >= 9 {
         Some(15) // 7.5pt
     } else if in_narrow_col || max_cols >= 5 {
         Some(17) // 8.5pt
