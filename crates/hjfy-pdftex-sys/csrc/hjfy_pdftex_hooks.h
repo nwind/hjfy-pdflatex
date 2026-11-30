@@ -1454,13 +1454,14 @@ static inline void hjfy_docx_walk_math_field(uint32_t math_id, halfword field_ad
 
 static inline void hjfy_docx_walk_noad_scripts(uint32_t math_id, halfword q, smallnumber style, int depth) {
     smallnumber script_style = (style < 4) ? 4 : 6;
+    uint32_t op_limits = (zmem[q].hh.b0 == 17) ? (0x80u | ((uint32_t)zmem[q].hh.b1 & 0x03u)) : 0u;
     if (zmem[q + 3].hh.v.RH != 0) { /* subscr */
-        hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_SUB_START, 0, 0, NULL, 0);
+        hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_SUB_START, op_limits, 0, NULL, 0);
         hjfy_docx_walk_math_field(math_id, q + 3, 16, script_style, depth + 1);
         hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_SUB_END, 0, 0, NULL, 0);
     }
     if (zmem[q + 2].hh.v.RH != 0) { /* supscr */
-        hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_SUP_START, 0, 0, NULL, 0);
+        hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_SUP_START, op_limits, 0, NULL, 0);
         hjfy_docx_walk_math_field(math_id, q + 2, 16, script_style, depth + 1);
         hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_SUP_END, 0, 0, NULL, 0);
     }
@@ -1964,6 +1965,28 @@ static inline void hjfy_docx_walk_hlist_nodes(
     }
 }
 
+typedef struct {
+    halfword head;
+    char env_name[64];
+    uint8_t list_depth;
+    uint8_t valid;
+} HjfyDocxParStartCtx;
+
+static HjfyDocxParStartCtx hjfy_docx_par_ctx[64];
+
+/* Snapshot \@currenvir and \@listdepth when a paragraph starts in znewgraf(),
+ * BEFORE a subsequent \begin{itemize}/\end{itemize}/\[ mutates them prior to \par. */
+static inline void hjfy_docx_record_par_start(void) {
+    if (!hjfy_docx_enabled() || outputactive) return;
+    if (nestptr >= 0 && nestptr < 64) {
+        HjfyDocxParStartCtx *ctx = &hjfy_docx_par_ctx[nestptr];
+        ctx->head = curlist.headfield;
+        hjfy_read_nfss_macro("@currenvir", ctx->env_name, sizeof(ctx->env_name));
+        ctx->list_depth = hjfy_docx_read_list_depth();
+        ctx->valid = 1;
+    }
+}
+
 /* Capture the current horizontal paragraph right before linebreak() runs. */
 static inline void hjfy_docx_capture_current_par(void) {
     if (!hjfy_docx_enabled() || outputactive) return;
@@ -1971,7 +1994,17 @@ static inline void hjfy_docx_capture_current_par(void) {
 
     char env_name[64], macro_chain[256];
     char nfss_fam[32], nfss_ser[32], nfss_shp[32];
-    hjfy_read_nfss_macro("@currenvir", env_name, sizeof(env_name));
+    uint8_t list_depth;
+    if (nestptr >= 0 && nestptr < 64
+        && hjfy_docx_par_ctx[nestptr].valid
+        && hjfy_docx_par_ctx[nestptr].head == curlist.headfield) {
+        memcpy(env_name, hjfy_docx_par_ctx[nestptr].env_name, sizeof(env_name));
+        list_depth = hjfy_docx_par_ctx[nestptr].list_depth;
+        hjfy_docx_par_ctx[nestptr].valid = 0;
+    } else {
+        hjfy_read_nfss_macro("@currenvir", env_name, sizeof(env_name));
+        list_depth = hjfy_docx_read_list_depth();
+    }
     size_t chain_len = hjfy_docx_collect_semantic_macros(macro_chain, sizeof(macro_chain));
     hjfy_read_nfss_macro("f@family", nfss_fam, sizeof(nfss_fam));
     hjfy_read_nfss_macro("f@series", nfss_ser, sizeof(nfss_ser));
@@ -1979,7 +2012,6 @@ static inline void hjfy_docx_capture_current_par(void) {
 
     internalfontnumber f = zeqtb[27689].hh.v.RH;
     scaled fsize = (f > 0) ? fontsize[f] : (10 * 65536);
-    uint8_t list_depth = hjfy_docx_read_list_depth();
 
     uint32_t par_id = hjfy_docx_begin_par(
         env_name, strlen(env_name),

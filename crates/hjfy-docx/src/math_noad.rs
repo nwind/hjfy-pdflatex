@@ -54,6 +54,8 @@ pub enum MathNode {
         base: Box<MathNode>,
         sub: Option<Vec<MathNode>>,
         sup: Option<Vec<MathNode>>,
+        /// Non-zero when attached to an `op_noad`: `0x80` = normal, `0x81` = `\limits`, `0x82` = `\nolimits`.
+        limits_mode: u8,
     },
     Fraction {
         num: Vec<MathNode>,
@@ -107,8 +109,14 @@ pub struct CapturedMath {
 enum BuilderFrame {
     Root(Vec<MathNode>),
     Group(Vec<MathNode>),
-    Sub(Vec<MathNode>),
-    Sup(Vec<MathNode>),
+    Sub {
+        nodes: Vec<MathNode>,
+        limits_mode: u8,
+    },
+    Sup {
+        nodes: Vec<MathNode>,
+        limits_mode: u8,
+    },
     FracNum {
         no_bar: bool,
         left_delim: Option<String>,
@@ -224,19 +232,33 @@ impl MathTreeBuilder {
                 }
             }
             MATH_OP_SUB_START => {
-                self.stack.push(BuilderFrame::Sub(Vec::new()));
+                self.stack.push(BuilderFrame::Sub {
+                    nodes: Vec::new(),
+                    limits_mode: (a & 0xFF) as u8,
+                });
             }
             MATH_OP_SUB_END => {
-                if let Some(BuilderFrame::Sub(sub_nodes)) = self.stack.pop() {
-                    self.attach_script(true, sub_nodes);
+                if let Some(BuilderFrame::Sub {
+                    nodes: sub_nodes,
+                    limits_mode,
+                }) = self.stack.pop()
+                {
+                    self.attach_script(true, sub_nodes, limits_mode);
                 }
             }
             MATH_OP_SUP_START => {
-                self.stack.push(BuilderFrame::Sup(Vec::new()));
+                self.stack.push(BuilderFrame::Sup {
+                    nodes: Vec::new(),
+                    limits_mode: (a & 0xFF) as u8,
+                });
             }
             MATH_OP_SUP_END => {
-                if let Some(BuilderFrame::Sup(sup_nodes)) = self.stack.pop() {
-                    self.attach_script(false, sup_nodes);
+                if let Some(BuilderFrame::Sup {
+                    nodes: sup_nodes,
+                    limits_mode,
+                }) = self.stack.pop()
+                {
+                    self.attach_script(false, sup_nodes, limits_mode);
                 }
             }
             MATH_OP_FRAC_START => {
@@ -424,8 +446,8 @@ impl MathTreeBuilder {
             let frame = self.stack.pop().unwrap();
             match frame {
                 BuilderFrame::Group(n)
-                | BuilderFrame::Sub(n)
-                | BuilderFrame::Sup(n)
+                | BuilderFrame::Sub { nodes: n, .. }
+                | BuilderFrame::Sup { nodes: n, .. }
                 | BuilderFrame::Radical(n)
                 | BuilderFrame::MatrixCell(n) => {
                     for item in n {
@@ -458,8 +480,8 @@ impl MathTreeBuilder {
         match self.stack.last_mut()? {
             BuilderFrame::Root(v)
             | BuilderFrame::Group(v)
-            | BuilderFrame::Sub(v)
-            | BuilderFrame::Sup(v)
+            | BuilderFrame::Sub { nodes: v, .. }
+            | BuilderFrame::Sup { nodes: v, .. }
             | BuilderFrame::FracNum { num: v, .. }
             | BuilderFrame::FracDen { den: v, .. }
             | BuilderFrame::Radical(v)
@@ -478,7 +500,7 @@ impl MathTreeBuilder {
         }
     }
 
-    fn attach_script(&mut self, is_sub: bool, script_nodes: Vec<MathNode>) {
+    fn attach_script(&mut self, is_sub: bool, script_nodes: Vec<MathNode>, limits_mode: u8) {
         if script_nodes.is_empty() {
             return;
         }
@@ -487,7 +509,12 @@ impl MathTreeBuilder {
         };
         if let Some(last) = v.pop() {
             match last {
-                MathNode::Scripts { base, sub, sup } => {
+                MathNode::Scripts {
+                    base,
+                    sub,
+                    sup,
+                    limits_mode: prev_lim,
+                } => {
                     let (new_sub, new_sup) = if is_sub {
                         (Some(script_nodes), sup)
                     } else {
@@ -497,6 +524,7 @@ impl MathTreeBuilder {
                         base,
                         sub: new_sub,
                         sup: new_sup,
+                        limits_mode: if limits_mode != 0 { limits_mode } else { prev_lim },
                     });
                 }
                 other => {
@@ -509,6 +537,7 @@ impl MathTreeBuilder {
                         base: Box::new(other),
                         sub,
                         sup,
+                        limits_mode,
                     });
                 }
             }
@@ -523,6 +552,7 @@ impl MathTreeBuilder {
                 base: Box::new(MathNode::Text(String::new())),
                 sub,
                 sup,
+                limits_mode,
             });
         }
     }

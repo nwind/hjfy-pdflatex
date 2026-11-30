@@ -489,6 +489,44 @@ impl DocxCollector {
                     promote_role_from_bookmarks(par);
                 }
 
+                // Continuation line of a multi-line `\title{Line 1 \\ Line 2}` (e.g. acmart, revtex4):
+                // if a `Heading(1)` without a section/chapter bookmark immediately follows `Title`,
+                // keep it styled as `Title` rather than demoting line 2 to left-aligned `Heading1`.
+                let prev_is_title = self
+                    .committed
+                    .iter()
+                    .rev()
+                    .find_map(|b| match b {
+                        CommittedBlock::Paragraph(pid) => self
+                            .paragraphs
+                            .get(pid)
+                            .filter(|p| !p.is_effectively_empty())
+                            .map(|p| p.role == BlockRole::Title),
+                        _ => Some(false),
+                    })
+                    .unwrap_or(false);
+                if prev_is_title
+                    && let Some(par) = self.paragraphs.get_mut(&handle_id)
+                    && par.role == BlockRole::Heading(1)
+                    && !par.bookmarks.iter().any(|b| {
+                        b.starts_with("section.")
+                            || b.starts_with("chapter.")
+                            || b.starts_with("subsection.")
+                    })
+                {
+                    let pt = par.plain_text();
+                    let t = pt.trim();
+                    let starts_sec_num = t
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_digit())
+                        || t.starts_with("I.")
+                        || t.starts_with("I ");
+                    if !t.is_empty() && !starts_sec_num {
+                        par.role = BlockRole::Title;
+                    }
+                }
+
                 // Deduplicate adjacent identical caption paragraphs (e.g. IEEEtran / \@makecaption fallback).
                 let is_dup_caption = if let Some(CommittedBlock::Paragraph(prev_id)) = self.committed.last()
                     && let (Some(prev_par), Some(cur_par)) =

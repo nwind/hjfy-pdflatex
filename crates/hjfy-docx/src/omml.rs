@@ -48,10 +48,20 @@ pub fn emit_display_omml_paragraph(
         out.push_str("<w:right w:val=\"none\"/><w:insideH w:val=\"none\"/><w:insideV w:val=\"none\"/>");
         out.push_str("</w:tblBorders></w:tblPr>");
         if two_column {
-            // Maximize horizontal space inside narrow 2-column width (86% math | 14% eqno, noWrap)
-            out.push_str("<w:tblGrid><w:gridCol w:w=\"3870\"/><w:gridCol w:w=\"630\"/></w:tblGrid>");
+            // Allocate enough width for right eqno so tags like `(22)` or `(A.12)` never wrap.
+            let eqno_pct = (eqno.chars().count() * 140 + 280).clamp(850, 1200);
+            let math_pct = 5000 - eqno_pct;
+            let eqno_col = (4500 * eqno_pct) / 5000;
+            let math_col = 4500 - eqno_col;
+            out.push_str("<w:tblGrid><w:gridCol w:w=\"");
+            out.push_str(&math_col.to_string());
+            out.push_str("\"/><w:gridCol w:w=\"");
+            out.push_str(&eqno_col.to_string());
+            out.push_str("\"/></w:tblGrid>");
             out.push_str("<w:tr>");
-            out.push_str("<w:tc><w:tcPr><w:tcW w:w=\"4300\" w:type=\"pct\"/><w:vAlign w:val=\"center\"/></w:tcPr>");
+            out.push_str("<w:tc><w:tcPr><w:tcW w:w=\"");
+            out.push_str(&math_pct.to_string());
+            out.push_str("\" w:type=\"pct\"/><w:vAlign w:val=\"center\"/></w:tcPr>");
             out.push_str("<w:p><w:pPr><w:jc w:val=\"center\"/><w:spacing w:before=\"50\" w:after=\"50\"/></w:pPr>");
             if let Some(ref prose) = pure_long_prose {
                 out.push_str("<w:r><w:rPr><w:i/></w:rPr><w:t xml:space=\"preserve\">");
@@ -62,7 +72,9 @@ pub fn emit_display_omml_paragraph(
                 emit_nodes(out, effective_nodes, true, arena);
                 out.push_str("</m:oMath></m:oMathPara></w:p></w:tc>");
             }
-            out.push_str("<w:tc><w:tcPr><w:tcW w:w=\"700\" w:type=\"pct\"/><w:noWrap/><w:vAlign w:val=\"center\"/></w:tcPr>");
+            out.push_str("<w:tc><w:tcPr><w:tcW w:w=\"");
+            out.push_str(&eqno_pct.to_string());
+            out.push_str("\" w:type=\"pct\"/><w:noWrap/><w:vAlign w:val=\"center\"/></w:tcPr>");
             out.push_str("<w:p><w:pPr><w:jc w:val=\"right\"/><w:spacing w:before=\"50\" w:after=\"50\"/></w:pPr>");
             out.push_str("<w:r><w:t xml:space=\"preserve\">");
             push_xml_escaped(out, eqno);
@@ -161,7 +173,7 @@ fn looks_like_eqno_tag(s: &str) -> bool {
     wrapped && t.bytes().any(|b| b.is_ascii_digit())
 }
 
-fn unwrap_outer_eq_table(tbl_id: u32, arena: &DocumentArena) -> Option<(u32, String)> {
+pub(crate) fn unwrap_outer_eq_table(tbl_id: u32, arena: &DocumentArena) -> Option<(u32, String)> {
     let tbl = arena.tables.get(&tbl_id)?;
     if tbl.rows.len() != 1 {
         return None;
@@ -352,6 +364,7 @@ fn emit_nodes_rec(
                     base: sb_base,
                     sub,
                     sup,
+                    limits_mode,
                 } => {
                     let accented = MathNode::Scripts {
                         base: Box::new(MathNode::Accent {
@@ -360,6 +373,7 @@ fn emit_nodes_rec(
                         }),
                         sub: sub.clone(),
                         sup: sup.clone(),
+                        limits_mode: *limits_mode,
                     };
                     emit_node(out, &accented, is_display, arena);
                     i += 2;
@@ -458,6 +472,22 @@ fn fuse_not_relation(rel: &str, allow_pipe: bool) -> Option<&'static str> {
     }
 }
 
+fn is_nary_node(node: &MathNode) -> bool {
+    match node {
+        MathNode::Symbol {
+            is_large_op: true, ..
+        } => true,
+        MathNode::Scripts { base, .. } => matches!(
+            base.as_ref(),
+            MathNode::Symbol {
+                is_large_op: true,
+                ..
+            }
+        ),
+        _ => false,
+    }
+}
+
 fn try_emit_nary(
     out: &mut String,
     slice: &[MathNode],
@@ -471,7 +501,12 @@ fn try_emit_nary(
             limits_mode,
             ..
         } => (text.as_str(), None, None, *limits_mode),
-        MathNode::Scripts { base, sub, sup } => match base.as_ref() {
+        MathNode::Scripts {
+            base,
+            sub,
+            sup,
+            limits_mode: script_lim,
+        } => match base.as_ref() {
             MathNode::Symbol {
                 text,
                 is_large_op: true,
@@ -481,7 +516,11 @@ fn try_emit_nary(
                 text.as_str(),
                 sub.as_deref(),
                 sup.as_deref(),
-                *limits_mode,
+                if *script_lim >= 0x80 {
+                    *script_lim & 0x03
+                } else {
+                    *limits_mode
+                },
             ),
             _ => return None,
         },
@@ -521,9 +560,9 @@ fn try_emit_nary(
         emit_nodes(out, s, false, arena);
     }
     out.push_str("</m:sup><m:e>");
-    // Attach immediate single operand if available; otherwise keep empty body
-    // so subsequent terms render cleanly after the operator.
-    if slice.len() > 1 && !matches!(slice[1], MathNode::Symbol { is_large_op: true, .. }) {
+    // Attach immediate single non-nary operand if available; keep empty body before
+    // another n-ary operator (e.g. `\sum_i \sum_j`) so both render as full `<m:nary>`.
+    if slice.len() > 1 && !is_nary_node(&slice[1]) {
         emit_node(out, &slice[1], is_display, arena);
         out.push_str("</m:e></m:nary>");
         return Some(2);
@@ -548,24 +587,18 @@ fn emit_node(
         MathNode::Group(children) => {
             emit_nodes(out, children, is_display, arena);
         }
-        MathNode::Scripts { base, sub, sup } => {
-            if let MathNode::GroupChr { is_over, .. } = base.as_ref() {
-                match (is_over, sub, sup) {
-                    (false, Some(sb), None) => {
-                        out.push_str("<m:limLow><m:e>");
-                        emit_node(out, base, is_display, arena);
-                        out.push_str("</m:e><m:lim>");
-                        emit_nodes(out, sb, false, arena);
-                        out.push_str("</m:lim></m:limLow>");
-                    }
-                    (true, None, Some(sp)) => {
-                        out.push_str("<m:limUpp><m:e>");
-                        emit_node(out, base, is_display, arena);
-                        out.push_str("</m:e><m:lim>");
-                        emit_nodes(out, sp, false, arena);
-                        out.push_str("</m:lim></m:limUpp>");
-                    }
-                    (_, Some(sb), Some(sp)) => {
+        MathNode::Scripts {
+            base,
+            sub,
+            sup,
+            limits_mode,
+        } => {
+            let use_vert_limits = matches!(base.as_ref(), MathNode::GroupChr { .. })
+                || *limits_mode == 0x81
+                || (is_display && *limits_mode == 0x80);
+            if use_vert_limits {
+                match (sub, sup) {
+                    (Some(sb), Some(sp)) => {
                         out.push_str("<m:limUpp><m:e><m:limLow><m:e>");
                         emit_node(out, base, is_display, arena);
                         out.push_str("</m:e><m:lim>");
@@ -574,21 +607,21 @@ fn emit_node(
                         emit_nodes(out, sp, false, arena);
                         out.push_str("</m:lim></m:limUpp>");
                     }
-                    (_, Some(sb), None) => {
+                    (Some(sb), None) => {
                         out.push_str("<m:limLow><m:e>");
                         emit_node(out, base, is_display, arena);
                         out.push_str("</m:e><m:lim>");
                         emit_nodes(out, sb, false, arena);
                         out.push_str("</m:lim></m:limLow>");
                     }
-                    (_, None, Some(sp)) => {
+                    (None, Some(sp)) => {
                         out.push_str("<m:limUpp><m:e>");
                         emit_node(out, base, is_display, arena);
                         out.push_str("</m:e><m:lim>");
                         emit_nodes(out, sp, false, arena);
                         out.push_str("</m:lim></m:limUpp>");
                     }
-                    (_, None, None) => emit_node(out, base, is_display, arena),
+                    (None, None) => emit_node(out, base, is_display, arena),
                 }
             } else {
                 match (sub, sup) {
@@ -1181,5 +1214,37 @@ mod tests {
         emit_inline_omml(&mut xml2, &b2.finish(), Some(&arena));
         assert!(xml2.contains(">/<"), "{xml2}");
         assert!(!xml2.contains("∤"), "{xml2}");
+    }
+
+    #[test]
+    fn emits_vertical_limits_for_stackrel_and_adjacent_nary_sums() {
+        // \stackrel{\sum}{s_1 s_2} -> <m:limUpp><m:e>s_1 s_2</m:e><m:lim>...</m:lim></m:limUpp>
+        let mut b = MathTreeBuilder::new(70, true);
+        b.push_op(MATH_OP_TEXT, 0, 0, "s1s2");
+        b.push_op(MATH_OP_SUP_START, 0x81, 0, "");
+        b.push_op(MATH_OP_SYMBOL, 0x50, (17 << 8) | 3, "cmex10"); // ∑
+        b.push_op(MATH_OP_SUP_END, 0, 0, "");
+        let mut xml = String::new();
+        emit_inline_omml(&mut xml, &b.finish(), None);
+        assert!(xml.contains("<m:limUpp><m:e>"), "{xml}");
+        assert!(xml.contains("s1s2"), "{xml}");
+        assert!(xml.contains("∑"), "{xml}");
+
+        // Adjacent \sum_{i=1}^B \sum_{j=1}^M x -> TWO <m:nary> elements
+        let mut b2 = MathTreeBuilder::new(71, true);
+        b2.push_op(MATH_OP_OP_LIMITS, 0, 0, "");
+        b2.push_op(MATH_OP_SYMBOL, 0x50, (17 << 8) | 3, "cmex10");
+        b2.push_op(MATH_OP_SUB_START, 0x80, 0, "");
+        b2.push_op(MATH_OP_SYMBOL, b'i' as u32, (16 << 8) | 1, "cmmi10");
+        b2.push_op(MATH_OP_SUB_END, 0, 0, "");
+        b2.push_op(MATH_OP_OP_LIMITS, 0, 0, "");
+        b2.push_op(MATH_OP_SYMBOL, 0x50, (17 << 8) | 3, "cmex10");
+        b2.push_op(MATH_OP_SUB_START, 0x80, 0, "");
+        b2.push_op(MATH_OP_SYMBOL, b'j' as u32, (16 << 8) | 1, "cmmi10");
+        b2.push_op(MATH_OP_SUB_END, 0, 0, "");
+        b2.push_op(MATH_OP_SYMBOL, b'x' as u32, (16 << 8) | 1, "cmmi10");
+        let mut xml2 = String::new();
+        emit_display_omml_paragraph(&mut xml2, &b2.finish(), false, None);
+        assert_eq!(xml2.matches("<m:nary>").count(), 2, "{xml2}");
     }
 }

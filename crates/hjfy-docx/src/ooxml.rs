@@ -22,6 +22,7 @@ use crate::math_noad::CapturedMath;
 use crate::media::{MediaFormat, PreparedMedia, is_full_width_image, prepare_media};
 use crate::omml::{
     emit_display_omml_paragraph, emit_eqarr_paragraph, emit_inline_omml, push_xml_escaped,
+    unwrap_outer_eq_table,
 };
 use crate::styles::{numbering_xml, settings_xml, styles_xml};
 
@@ -258,7 +259,7 @@ fn build_document_xml(arena: &DocumentArena, rels: &mut RelRegistry) -> String {
         currently_two_col =
             arena.two_column && !block_is_full_width.first().copied().unwrap_or(false);
 
-        let mut active_ordered_num_id: Option<u32> = None;
+        let mut active_ordered_num_ids: [Option<u32>; 4] = [None; 4];
         for (idx, block) in visible_blocks.iter().enumerate() {
             let want_two_col = arena.two_column && !block_is_full_width[idx];
             if arena.two_column && want_two_col != currently_two_col {
@@ -271,19 +272,39 @@ fn build_document_xml(arena: &DocumentArena, rels: &mut RelRegistry) -> String {
                 CommittedBlock::Paragraph(par_id) => {
                     if let Some(par) = arena.paragraphs.get(par_id) {
                         let (ordered_num_id, in_active_list) = match par.role {
-                            BlockRole::ListItem { ordered: true, .. } => {
-                                let id = *active_ordered_num_id.get_or_insert_with(|| {
+                            BlockRole::ListItem {
+                                ordered: true,
+                                level,
+                            } => {
+                                let lvl = (level as usize).min(3);
+                                for slot in &mut active_ordered_num_ids[lvl + 1..] {
+                                    *slot = None;
+                                }
+                                let id = *active_ordered_num_ids[lvl].get_or_insert_with(|| {
                                     let id = rels.next_ordered_num_id;
                                     rels.next_ordered_num_id += 1;
                                     id
                                 });
                                 (Some(id), true)
                             }
-                            BlockRole::ListContinuation { .. } => {
-                                (None, active_ordered_num_id.is_some())
+                            BlockRole::ListItem {
+                                ordered: false,
+                                level,
+                            } => {
+                                // Clear ordered lists at this level and deeper, but keep
+                                // enclosing outer ordered lists alive across nested itemize.
+                                let lvl = (level as usize).min(3);
+                                for slot in &mut active_ordered_num_ids[lvl..] {
+                                    *slot = None;
+                                }
+                                (None, true)
                             }
+                            BlockRole::ListContinuation { .. } => (
+                                None,
+                                active_ordered_num_ids.iter().any(Option::is_some),
+                            ),
                             _ => {
-                                active_ordered_num_id = None;
+                                active_ordered_num_ids = [None; 4];
                                 (None, false)
                             }
                         };
@@ -312,13 +333,13 @@ fn build_document_xml(arena: &DocumentArena, rels: &mut RelRegistry) -> String {
                 CommittedBlock::Table(tbl_id) => {
                     if let Some(tbl) = arena.tables.get(tbl_id) {
                         if !tbl.is_math_align {
-                            active_ordered_num_id = None;
+                            active_ordered_num_ids = [None; 4];
                         }
                         emit_table_or_math_align(&mut out, tbl, arena, rels, in_narrow_col);
                     }
                 }
                 CommittedBlock::Image(img_id) => {
-                    active_ordered_num_id = None;
+                    active_ordered_num_ids = [None; 4];
                     if let Some(img) = arena.images.get(img_id) {
                         emit_standalone_image_paragraph(
                             &mut out,
@@ -511,7 +532,7 @@ fn estimate_math_nodes_width(nodes: &[crate::math_noad::MathNode], arena: &Docum
             crate::math_noad::MathNode::Delimiter { body, .. } => {
                 w += 2 + estimate_math_nodes_width(body, arena, depth + 1);
             }
-            crate::math_noad::MathNode::Scripts { base, sub, sup } => {
+            crate::math_noad::MathNode::Scripts { base, sub, sup, .. } => {
                 w += estimate_math_nodes_width(std::slice::from_ref(base.as_ref()), arena, depth + 1);
                 let sw = sub.as_deref().map_or(0, |s| estimate_math_nodes_width(s, arena, depth + 1));
                 let pw = sup.as_deref().map_or(0, |s| estimate_math_nodes_width(s, arena, depth + 1));
@@ -597,12 +618,25 @@ fn estimate_math_table_max_row_width(tid: HandleId, arena: &DocumentArena, depth
 fn block_is_wide_display_math(block: &CommittedBlock, arena: &DocumentArena) -> bool {
     match block {
         CommittedBlock::DisplayMath { math_id, eqno } => arena.maths.get(math_id).is_some_and(|m| {
-            let has_eqno = eqno.is_some() || m.eqno.is_some();
-            let threshold = if has_eqno { 48 } else { 54 };
-            estimate_math_nodes_width(&m.nodes, arena, 0) >= threshold
+            let unwrapped = if m.eqno.is_none()
+                && m.nodes.len() == 1
+                && let crate::math_noad::MathNode::TableRef(outer_tid) = m.nodes[0]
+            {
+                unwrap_outer_eq_table(outer_tid, arena)
+            } else {
+                None
+            };
+            let has_eqno = eqno.is_some() || m.eqno.is_some() || unwrapped.is_some();
+            let threshold = if has_eqno { 44 } else { 50 };
+            let width = if let Some((inner_tid, _)) = unwrapped {
+                estimate_math_table_max_row_width(inner_tid, arena, 0)
+            } else {
+                estimate_math_nodes_width(&m.nodes, arena, 0)
+            };
+            width >= threshold
         }),
         CommittedBlock::Table(tid) => arena.tables.get(tid).is_some_and(|tbl| {
-            tbl.is_math_align && estimate_math_table_max_row_width(*tid, arena, 0) >= 54
+            tbl.is_math_align && estimate_math_table_max_row_width(*tid, arena, 0) >= 50
         }),
         _ => false,
     }
@@ -1445,48 +1479,95 @@ fn emit_image_run(
     out.push_str("</pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>");
 }
 
-/// Detects `url.sty`'s math-mode URL trick (`\url{https://...}` typeset as inline math
-/// symbols/text) and extracts clean plain ASCII text (converting math minus `−` back to `-`).
+/// Detects `url.sty`'s math-mode URL / `\email` trick (`\url{https://...}` or `acmart`
+/// `\email{user@domain.tld}` typeset as inline math symbols/text) and extracts clean
+/// wrappable plain ASCII text (converting math minus `−` back to `-`).
 fn try_extract_url_math_text(
     math: &crate::math_noad::CapturedMath,
     in_external_link: bool,
 ) -> Option<String> {
+    fn collect_ascii(nodes: &[crate::math_noad::MathNode], out: &mut String, depth: u8) -> bool {
+        if depth > 6 {
+            return false;
+        }
+        for node in nodes {
+            match node {
+                crate::math_noad::MathNode::Symbol { text, .. }
+                | crate::math_noad::MathNode::Text(text) => {
+                    for ch in text.chars() {
+                        if ch == '−' || ch == '–' {
+                            out.push('-');
+                        } else if ch.is_ascii() && !ch.is_ascii_control() {
+                            out.push(ch);
+                        } else {
+                            return false;
+                        }
+                    }
+                }
+                crate::math_noad::MathNode::Group(ch) => {
+                    if !collect_ascii(ch, out, depth + 1) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
     if math.nodes.is_empty() {
         return None;
     }
     let mut s = String::new();
-    for node in &math.nodes {
-        match node {
-            crate::math_noad::MathNode::Symbol { text, .. }
-            | crate::math_noad::MathNode::Text(text) => {
-                for ch in text.chars() {
-                    if ch == '−' || ch == '–' {
-                        s.push('-');
-                    } else if ch.is_ascii() && !ch.is_ascii_control() {
-                        s.push(ch);
-                    } else {
-                        return None;
-                    }
-                }
-            }
-            _ => return None,
-        }
+    if !collect_ascii(&math.nodes, &mut s, 0) {
+        return None;
     }
     let trimmed = s.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if in_external_link
+    let is_url = in_external_link
         || trimmed.starts_with("http://")
         || trimmed.starts_with("https://")
         || trimmed.starts_with("mailto:")
         || trimmed.starts_with("ftp://")
-        || trimmed.starts_with("www.")
-    {
-        Some(s)
-    } else {
-        None
+        || trimmed.starts_with("www.");
+    if is_url {
+        return Some(s);
     }
+    if looks_like_email_text(trimmed) {
+        // TeX math mode strips spaces after commas in `\email{a@x.com, b@y.com}`;
+        // restore `, ` so Word wraps multi-email lists cleanly inside narrow columns.
+        let mut spaced = String::with_capacity(s.len() + 8);
+        let chars: Vec<char> = s.chars().collect();
+        for (i, &c) in chars.iter().enumerate() {
+            spaced.push(c);
+            if c == ',' && chars.get(i + 1).is_some_and(|&n| n != ' ') {
+                spaced.push(' ');
+            }
+        }
+        return Some(spaced);
+    }
+    None
+}
+
+fn looks_like_email_text(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'@' && idx > 0 && idx + 3 < bytes.len() {
+            let prev = bytes[idx - 1];
+            if prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'.' | b'-' | b'+' | b'}') {
+                let after = &s[idx + 1..];
+                let domain_end = after
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-')))
+                    .unwrap_or(after.len());
+                let domain = &after[..domain_end];
+                if domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.') {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn build_footnotes_xml(
@@ -1590,6 +1671,7 @@ fn is_footnote_mark_math(math: &crate::math_noad::CapturedMath, id_str: &str) ->
         base,
         sub: None,
         sup: Some(sup),
+        ..
     } = &math.nodes[0]
     {
         let base_empty = match base.as_ref() {
@@ -1719,5 +1801,30 @@ fn sanitize_bookmark_name(raw: &str) -> String {
         format!("bm_{s}")
     } else {
         s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math_noad::{MATH_OP_SYMBOL, MathTreeBuilder};
+
+    #[test]
+    fn extracts_acmart_math_mode_email_list_with_comma_spacing() {
+        let mut b = MathTreeBuilder::new(1, false);
+        for ch in "a@foo.edu,b@bar.org".bytes() {
+            b.push_op(MATH_OP_SYMBOL, ch as u32, 16 << 8, "cmr10");
+        }
+        let m = b.finish();
+        assert_eq!(
+            try_extract_url_math_text(&m, false).as_deref(),
+            Some("a@foo.edu, b@bar.org")
+        );
+
+        let mut math_only = MathTreeBuilder::new(2, false);
+        for ch in "x+y=z".bytes() {
+            math_only.push_op(MATH_OP_SYMBOL, ch as u32, (16 << 8) | 1, "cmmi10");
+        }
+        assert_eq!(try_extract_url_math_text(&math_only.finish(), false), None);
     }
 }

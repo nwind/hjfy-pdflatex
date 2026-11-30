@@ -33966,6 +33966,9 @@ znewgraf ( boolean indented )
   } 
   pushnest () ;
   curlist .modefield = 105 ;
+#ifdef HJFY_CJK
+  hjfy_docx_record_par_start () ;
+#endif
   curlist .auxfield .hh .v.LH = 1000 ;
   if ( eqtb [29327 ].cint <= 0 ) 
   curlang = 0 ;
