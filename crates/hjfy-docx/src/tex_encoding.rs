@@ -13,11 +13,14 @@ pub enum TexTextEncoding {
 }
 
 pub fn detect_text_encoding(tex_font_name: &str) -> TexTextEncoding {
-    let lower = tex_font_name.to_ascii_lowercase();
+    let raw_lower = tex_font_name.to_ascii_lowercase();
+    let has_t1_hint = raw_lower.ends_with("#t1");
+    let lower = raw_lower.trim_end_matches("#t1");
     if lower.starts_with("tc") || lower.ends_with("8c") || lower.contains("-ts1") {
         return TexTextEncoding::Ts1;
     }
-    if lower.starts_with("ec")
+    if has_t1_hint
+        || lower.starts_with("ec")
         || lower.ends_with("8t")
         || lower.contains("-t1")
         || lower.contains("t1-")
@@ -606,5 +609,8 @@ mod tests {
         assert!(!is_accent_slot(b'~' as u32, "cmtt10"));
         assert!(is_accent_slot(0x5F, "cmr10"));
         assert_eq!(decode_text_char(b'_' as u32, false, "cmtt10").as_deref(), Some("_"));
+        // Custom 8-bit T1 fonts (tagged with `#t1` from fontec >= 0xE0) decode 0x15 as en-dash, not OT1 breve
+        assert!(!is_accent_slot(0x15, "bytesans#t1"));
+        assert_eq!(decode_text_char(0x15, false, "bytesans#t1").as_deref(), Some("–"));
     }
 }

@@ -44,15 +44,15 @@ pub fn emit_display_omml_paragraph(
         out.push_str("<w:right w:val=\"none\"/><w:insideH w:val=\"none\"/><w:insideV w:val=\"none\"/>");
         out.push_str("</w:tblBorders></w:tblPr>");
         if two_column {
-            // Maximize horizontal space inside narrow 2-column width (88% math | 12% eqno)
-            out.push_str("<w:tblGrid><w:gridCol w:w=\"3960\"/><w:gridCol w:w=\"540\"/></w:tblGrid>");
+            // Maximize horizontal space inside narrow 2-column width (86% math | 14% eqno, noWrap)
+            out.push_str("<w:tblGrid><w:gridCol w:w=\"3870\"/><w:gridCol w:w=\"630\"/></w:tblGrid>");
             out.push_str("<w:tr>");
-            out.push_str("<w:tc><w:tcPr><w:tcW w:w=\"4400\" w:type=\"pct\"/><w:vAlign w:val=\"center\"/></w:tcPr>");
+            out.push_str("<w:tc><w:tcPr><w:tcW w:w=\"4300\" w:type=\"pct\"/><w:vAlign w:val=\"center\"/></w:tcPr>");
             out.push_str("<w:p><w:pPr><w:jc w:val=\"center\"/><w:spacing w:before=\"50\" w:after=\"50\"/></w:pPr>");
             out.push_str("<m:oMathPara><m:oMath>");
             emit_nodes(out, effective_nodes, true, arena);
             out.push_str("</m:oMath></m:oMathPara></w:p></w:tc>");
-            out.push_str("<w:tc><w:tcPr><w:tcW w:w=\"600\" w:type=\"pct\"/><w:vAlign w:val=\"center\"/></w:tcPr>");
+            out.push_str("<w:tc><w:tcPr><w:tcW w:w=\"700\" w:type=\"pct\"/><w:noWrap/><w:vAlign w:val=\"center\"/></w:tcPr>");
             out.push_str("<w:p><w:pPr><w:jc w:val=\"right\"/><w:spacing w:before=\"50\" w:after=\"50\"/></w:pPr>");
             out.push_str("<w:r><w:t xml:space=\"preserve\">");
             push_xml_escaped(out, eqno);
@@ -67,7 +67,7 @@ pub fn emit_display_omml_paragraph(
             out.push_str("<m:oMathPara><m:oMath>");
             emit_nodes(out, effective_nodes, true, arena);
             out.push_str("</m:oMath></m:oMathPara></w:p></w:tc>");
-            out.push_str("<w:tc><w:tcPr><w:tcW w:w=\"550\" w:type=\"pct\"/><w:vAlign w:val=\"center\"/></w:tcPr>");
+            out.push_str("<w:tc><w:tcPr><w:tcW w:w=\"550\" w:type=\"pct\"/><w:noWrap/><w:vAlign w:val=\"center\"/></w:tcPr>");
             out.push_str("<w:p><w:pPr><w:jc w:val=\"right\"/><w:spacing w:before=\"70\" w:after=\"70\"/></w:pPr>");
             out.push_str("<w:r><w:t xml:space=\"preserve\">");
             push_xml_escaped(out, eqno);

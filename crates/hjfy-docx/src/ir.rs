@@ -40,7 +40,9 @@ impl RunStyle {
         let fam_l = nfss_family.to_ascii_lowercase();
         let ser_l = nfss_series.to_ascii_lowercase();
         let shp_l = nfss_shape.to_ascii_lowercase();
-        let tfn_l = tex_font_name.to_ascii_lowercase();
+        let tfn_l = tex_font_name
+            .trim_end_matches("#t1")
+            .to_ascii_lowercase();
 
         let bold = ser_l.contains('b')
             || tfn_l.contains("bx")

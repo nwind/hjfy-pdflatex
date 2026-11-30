@@ -1589,8 +1589,16 @@ static inline void hjfy_docx_walk_hlist_nodes(
             if (!*in_inline_math) {
                 internalfontnumber f = (internalfontnumber)zmem[p].hh.b0;
                 uint32_t ch = (uint32_t)zmem[p].hh.b1;
-                char tfn[64];
-                hjfy_read_tex_font_name(f, tfn, sizeof(tfn));
+                char tfn[68];
+                hjfy_read_tex_font_name(f, tfn, 64);
+                /* 8-bit TFM fonts (fontec >= 0x80) use T1/Cork (not 7-bit OT1 0..127),
+                 * fixing custom T1 corporate fonts (e.g. bytesans, fontec=0xDF) whose names omit `-t1`. */
+                if (f > 0 && fontec[f] >= 0x80) {
+                    size_t tl = strlen(tfn);
+                    if (tl + 3 < sizeof(tfn)) {
+                        memcpy(tfn + tl, "#t1", 4);
+                    }
+                }
                 scaled fsize = (f > 0) ? fontsize[f] : (10 * 65536);
                 hjfy_docx_par_push_char(par_id, ch, 0, tfn, "", "", "", fsize);
             }
