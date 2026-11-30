@@ -98,7 +98,7 @@ pub fn decode_math_char(tex_font_name: &str, code: u8, fam: u8) -> DecodedMathCh
 
     // 3c. newtxmath lettersA (`txmiaX`, `ntxmia`, `nxlmia`, `z*mia`): must run BEFORE OML (`mi`)!
     if lower.contains("mia")
-        && let Some((s, var)) = decode_txmia(code)
+        && let Some((s, var)) = decode_txmia(&lower, code)
     {
         return DecodedMathChar {
             text: s.to_owned(),
@@ -893,8 +893,8 @@ fn decode_oms(c: u8) -> Option<(&'static str, MathVariant)> {
     Some((s, MathVariant::Plain))
 }
 
-/// newtxmath `lettersA` (`txmiaX`, `ntxmia`) symbol & upright Greek/Blackboard table.
-fn decode_txmia(c: u8) -> Option<(&'static str, MathVariant)> {
+/// newtxmath `lettersA` (`txmiaX`, `ntxmia`, `nxlmia`) symbol & upright Greek/Blackboard table.
+fn decode_txmia(lower: &str, c: u8) -> Option<(&'static str, MathVariant)> {
     if (132..=157).contains(&c) {
         return Some((ascii_letter(b'A' + (c - 132)), MathVariant::DoubleStruck));
     }
@@ -906,6 +906,13 @@ fn decode_txmia(c: u8) -> Option<(&'static str, MathVariant)> {
     }
     if (225..=250).contains(&c) {
         return Some((ascii_letter(b'a' + (c - 225)), MathVariant::DoubleStruck));
+    }
+    // Modern newtxmath (`ntxmia`, `nxlmia`, `txmiax`) places blackboard digits 0..9 in slots 43..52
+    // (moving `\nsubset`/`\nsupset`/`\notin`/`\notni` to slots 54..57).
+    let is_newtx = lower.starts_with("ntx") || lower.starts_with("nxl") || lower.contains("miax");
+    if is_newtx && (43..=52).contains(&c) {
+        const BB_DIGITS: [&str; 10] = ["𝟘", "𝟙", "𝟚", "𝟛", "𝟜", "𝟝", "𝟞", "𝟟", "𝟠", "𝟡"];
+        return Some((BB_DIGITS[(c - 43) as usize], MathVariant::Plain));
     }
     let s = match c {
         0 => "Γ",
@@ -1335,5 +1342,8 @@ mod tests {
         assert_eq!(decode_math_char("MnSymbolE10", 0x88, 3).text, "(");
         assert_eq!(decode_math_char("MnSymbolE10", 0x8D, 3).text, ")");
         assert_eq!(decode_math_char("MnSymbolF10", 0x51, 2).text, "∑");
+        assert_eq!(decode_math_char("ntxmia", 44, 4).text, "𝟙");
+        assert_eq!(decode_math_char("txmiaX", 43, 4).text, "𝟘");
+        assert_eq!(decode_math_char("ntxmia", 56, 4).text, "∉");
     }
 }
