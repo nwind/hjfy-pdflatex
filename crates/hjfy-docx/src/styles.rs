@@ -311,9 +311,11 @@ pub fn styles_xml(two_column: bool) -> String {
 
 /// Returns `word/numbering.xml` defining:
 /// - `numId="1"`: bullet list (unordered, 4 levels)
-/// - `numId="2"`: decimal/alpha/roman list (ordered, 4 levels)
-pub fn numbering_xml() -> &'static str {
-    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+/// - `numId="2"..`: distinct ordered lists (`decimal`/`lowerLetter`/`lowerRoman`/`upperLetter`),
+///   each with explicit `startOverride=1` so every LaTeX `\begin{enumerate}` restarts cleanly at `1.`.
+pub fn numbering_xml(ordered_list_count: u32) -> String {
+    let mut out = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
   <w:abstractNum w:abstractNumId="0">
     <w:multiLevelType w:val="hybridMultilevel"/>
@@ -381,12 +383,24 @@ pub fn numbering_xml() -> &'static str {
 
   <w:num w:numId="1">
     <w:abstractNumId w:val="0"/>
-  </w:num>
-  <w:num w:numId="2">
+  </w:num>"#,
+    );
+    let count = ordered_list_count.max(1);
+    for idx in 0..count {
+        let num_id = 2 + idx;
+        out.push_str(&format!(
+            r#"
+  <w:num w:numId="{num_id}">
     <w:abstractNumId w:val="1"/>
-  </w:num>
-</w:numbering>
-"#
+    <w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride>
+    <w:lvlOverride w:ilvl="1"><w:startOverride w:val="1"/></w:lvlOverride>
+    <w:lvlOverride w:ilvl="2"><w:startOverride w:val="1"/></w:lvlOverride>
+    <w:lvlOverride w:ilvl="3"><w:startOverride w:val="1"/></w:lvlOverride>
+  </w:num>"#
+        ));
+    }
+    out.push_str("\n</w:numbering>\n");
+    out
 }
 
 /// Returns `word/settings.xml` configuring Cambria Math and clean display math defaults.

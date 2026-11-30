@@ -140,7 +140,7 @@ impl DocxCollector {
         } else {
             classify_block_role(env_name, macro_chain, font_size_sp, list_depth)
         };
-        let par = CapturedParagraph::new(
+        let mut par = CapturedParagraph::new(
             id,
             role,
             env_name.trim().to_owned(),
@@ -148,6 +148,7 @@ impl DocxCollector {
             font_size_sp,
             is_restricted_cell,
         );
+        par.list_depth = list_depth;
         self.paragraphs.insert(id, par);
         id
     }
@@ -294,6 +295,16 @@ impl DocxCollector {
     }
 
     fn end_par(&mut self, par_id: HandleId) {
+        let first_is_math_bullet = self.paragraphs.get(&par_id).is_some_and(|par| {
+            matches!(par.inlines.first(), Some(InlineNode::Math { math_id, .. }) if self.maths.get(math_id).is_some_and(|m| {
+                m.nodes.len() == 1
+                    && matches!(
+                        &m.nodes[0],
+                        crate::math_noad::MathNode::Symbol { text, .. }
+                            if matches!(text.as_str(), "•" | "◦" | "▪" | "‣" | "·" | "−" | "–" | "-")
+                    )
+            }))
+        });
         if let Some(par) = self.paragraphs.get_mut(&par_id) {
             if let Some((acc_cp, acc_font)) = par.pending_accent.take()
                 && let Some(acc_txt) = decode_text_char(acc_cp, false, &acc_font)
@@ -304,7 +315,7 @@ impl DocxCollector {
                 });
             }
             par.end_link();
-            refine_paragraph_post_capture(par);
+            refine_paragraph_post_capture(par, first_is_math_bullet);
         }
     }
 
@@ -662,7 +673,15 @@ fn has_macro(chain: &str, name: &str) -> bool {
     chain.split('|').any(|m| m == name || m.trim_end_matches('*') == name)
 }
 
-fn refine_paragraph_post_capture(par: &mut CapturedParagraph) {
+fn is_display_math_env(env: &str) -> bool {
+    is_math_align_env(env)
+        || matches!(
+            env,
+            "equation" | "equation*" | "displaymath" | "math"
+        )
+}
+
+fn refine_paragraph_post_capture(par: &mut CapturedParagraph, first_is_math_bullet: bool) {
     // Trim leading/trailing whitespace in text runs
     if let Some(InlineNode::Text { text, .. }) = par.inlines.first_mut() {
         let trimmed = text.trim_start().to_owned();
@@ -752,18 +771,60 @@ fn refine_paragraph_post_capture(par: &mut CapturedParagraph) {
         }
     }
 
-    // Strip leading TeX bullet/number marker inside `itemize`/`enumerate` so Word's
-    // native `<w:numPr>` doesn't double-render bullets/numbers.
-    if let BlockRole::ListItem { ordered, .. } = par.role
-        && let Some(InlineNode::Text { text, .. }) = par.inlines.first_mut()
+    // Recover list items whose paragraph was closed by `\[` / `\begin{equation}` / `\begin{align}`,
+    // which temporarily overwrote `\@currenvir` to the display math env before `linebreak()` ran.
+    if par.role == BlockRole::Paragraph
+        && !par.is_restricted_cell
+        && par.list_depth > 0
+        && is_display_math_env(&par.env_name)
     {
+        let level = par.list_depth.saturating_sub(1);
+        if first_is_math_bullet {
+            par.role = BlockRole::ListItem {
+                ordered: false,
+                level,
+            };
+        } else if let Some(InlineNode::Text { text, .. }) = par.inlines.first() {
+            let trimmed = text.trim_start();
+            if strip_leading_enum_label(trimmed).is_some() {
+                par.role = BlockRole::ListItem {
+                    ordered: true,
+                    level,
+                };
+            } else if trimmed.starts_with(['•', '◦', '▪', '‣']) {
+                par.role = BlockRole::ListItem {
+                    ordered: false,
+                    level,
+                };
+            }
+        }
+    }
+
+    // Strip leading TeX bullet/number marker inside `itemize`/`enumerate` so Word's
+    // native `<w:numPr>` doesn't double-render bullets/numbers. Also demote ordered-list
+    // continuation paragraphs (e.g. prose resuming after display math inside an `\item`)
+    // that have no leading enum marker or `Item.` bookmark so they don't spawn a bogus number.
+    if let BlockRole::ListItem { ordered, level } = par.role {
         if !ordered {
-            let trimmed = text
-                .trim_start_matches(['•', '–', '-', '*', '◦', '▪', ' '])
-                .to_owned();
-            *text = trimmed;
-        } else if let Some(rest) = strip_leading_enum_label(text) {
-            *text = rest.to_owned();
+            if let Some(InlineNode::Text { text, .. }) = par.inlines.first_mut() {
+                let trimmed = text
+                    .trim_start_matches(['•', '–', '-', '*', '◦', '▪', ' '])
+                    .to_owned();
+                *text = trimmed;
+            }
+        } else {
+            let mut stripped_label = false;
+            if let Some(InlineNode::Text { text, .. }) = par.inlines.first_mut()
+                && let Some(rest) = strip_leading_enum_label(text)
+            {
+                *text = rest.to_owned();
+                stripped_label = true;
+            }
+            let has_item_bookmark = par.bookmarks.iter().any(|b| b.starts_with("Item."));
+            let starts_with_text = matches!(par.inlines.first(), Some(InlineNode::Text { .. }));
+            if !stripped_label && !has_item_bookmark && starts_with_text {
+                par.role = BlockRole::ListContinuation { level };
+            }
         }
     }
 
@@ -799,23 +860,43 @@ fn promote_role_from_bookmarks(par: &mut CapturedParagraph) {
     }
 }
 
+fn is_enum_token(tok: &str) -> bool {
+    if tok.is_empty() || tok.len() > 4 {
+        return false;
+    }
+    if tok.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    if tok.len() == 1 && tok.as_bytes()[0].is_ascii_alphabetic() {
+        return true;
+    }
+    matches!(
+        tok.to_ascii_lowercase().as_str(),
+        "i" | "ii" | "iii" | "iv" | "v" | "vi" | "vii" | "viii" | "ix" | "x" | "xi" | "xii"
+    )
+}
+
 fn strip_leading_enum_label(s: &str) -> Option<&str> {
     let trimmed = s.trim_start();
-    // Matches "(a) ", "(1) ", "1. ", "1) ", "i. ", "a) ", "A. "
-    if let Some(rest) = trimmed.strip_prefix('(')
-        && let Some(idx) = rest.find(')')
-        && idx > 0
-        && idx <= 4
-        && rest[..idx].chars().all(|c| c.is_ascii_alphanumeric())
-    {
-        return Some(rest[idx + 1..].trim_start());
+    // Matches "(a) ", "(1) ", "[1] ", "1. ", "1) ", "ii. ", "a) ", "A. "
+    for (open, close) in [('(', ')'), ('[', ']')] {
+        if let Some(rest) = trimmed.strip_prefix(open)
+            && let Some(idx) = rest.find(close)
+            && is_enum_token(&rest[..idx])
+        {
+            let after = &rest[idx + 1..];
+            if after.is_empty() || after.starts_with(char::is_whitespace) {
+                return Some(after.trim_start());
+            }
+        }
     }
     if let Some(idx) = trimmed.find(['.', ')'])
-        && idx > 0
-        && idx <= 4
-        && trimmed[..idx].chars().all(|c| c.is_ascii_alphanumeric())
+        && is_enum_token(&trimmed[..idx])
     {
-        return Some(trimmed[idx + 1..].trim_start());
+        let after = &trimmed[idx + 1..];
+        if after.is_empty() || after.starts_with(char::is_whitespace) {
+            return Some(after.trim_start());
+        }
     }
     None
 }
@@ -1173,11 +1254,48 @@ mod tests {
             }],
         });
         par.inlines.push(InlineNode::FootnoteRef { footnote_id: 7 });
-        refine_paragraph_post_capture(&mut par);
+        refine_paragraph_post_capture(&mut par, false);
         assert_eq!(par.inlines.len(), 2);
         assert!(matches!(par.inlines[1], InlineNode::FootnoteRef { footnote_id: 7 }));
         assert_eq!(strip_leading_enum_label("1) Interleaved"), Some("Interleaved"));
         assert_eq!(strip_leading_enum_label("(a) First"), Some("First"));
         assert_eq!(strip_leading_enum_label("2. Second"), Some("Second"));
+        assert_eq!(strip_leading_enum_label("Eq. (1)"), None);
+        assert_eq!(strip_leading_enum_label("1.5x faster"), None);
+
+        // Display-math-interrupted `\item` recovers ListItem role and strips `3. `
+        let mut interrupted = CapturedParagraph::new(
+            2,
+            BlockRole::Paragraph,
+            "equation*".to_owned(),
+            String::new(),
+            655360,
+            false,
+        );
+        interrupted.list_depth = 1;
+        interrupted.inlines.push(InlineNode::Text {
+            text: "3. Permutation:".to_owned(),
+            style: RunStyle::default(),
+        });
+        refine_paragraph_post_capture(&mut interrupted, false);
+        assert_eq!(interrupted.role, BlockRole::ListItem { ordered: true, level: 0 });
+        assert_eq!(interrupted.plain_text(), "Permutation:");
+
+        // Continuation paragraph after display math inside `enumerate` demotes to ListContinuation
+        let mut cont = CapturedParagraph::new(
+            3,
+            BlockRole::ListItem { ordered: true, level: 0 },
+            "enumerate".to_owned(),
+            String::new(),
+            655360,
+            false,
+        );
+        cont.list_depth = 1;
+        cont.inlines.push(InlineNode::Text {
+            text: "The arbiter sends the sets.".to_owned(),
+            style: RunStyle::default(),
+        });
+        refine_paragraph_post_capture(&mut cont, false);
+        assert_eq!(cont.role, BlockRole::ListContinuation { level: 0 });
     }
 }

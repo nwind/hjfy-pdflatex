@@ -719,15 +719,33 @@ fn emit_table_ref_omml_rec(out: &mut String, tbl_id: u32, arena: &DocumentArena,
         out.push_str("</m:eqArr>");
     } else {
         out.push_str("<m:m>");
+        let mut emitted_rows = 0usize;
+        let mut row_buf = String::new();
         for row in &tbl.rows {
-            out.push_str("<m:mr>");
+            row_buf.clear();
+            let mut row_has_content = false;
+            row_buf.push_str("<m:mr>");
             for cell in &row.cells {
-                out.push_str("<m:e>");
-                let mut has_content = false;
-                emit_math_cell_inlines(out, &cell.block_handles, arena, &mut has_content, depth);
-                out.push_str("</m:e>");
+                row_buf.push_str("<m:e>");
+                let mut cell_has_content = false;
+                emit_math_cell_inlines(
+                    &mut row_buf,
+                    &cell.block_handles,
+                    arena,
+                    &mut cell_has_content,
+                    depth,
+                );
+                row_has_content |= cell_has_content;
+                row_buf.push_str("</m:e>");
             }
-            out.push_str("</m:mr>");
+            row_buf.push_str("</m:mr>");
+            if row_has_content {
+                out.push_str(&row_buf);
+                emitted_rows += 1;
+            }
+        }
+        if emitted_rows == 0 {
+            out.push_str("<m:mr><m:e/></m:mr>");
         }
         out.push_str("</m:m>");
     }

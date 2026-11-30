@@ -51,6 +51,7 @@ struct RelRegistry {
     next_docpr_id: u32,
     next_bookmark_id: u32,
     next_media_idx: u32,
+    next_ordered_num_id: u32,
     /// `(rId, rel_type, target, is_external)`
     rels: Vec<(String, &'static str, String, bool)>,
     /// Embedded media entries `(zip_path, bytes)`
@@ -73,6 +74,7 @@ impl RelRegistry {
             next_docpr_id: 1,
             next_bookmark_id: 1,
             next_media_idx: 1,
+            next_ordered_num_id: 2,
             rels: Vec::new(),
             media_files: Vec::new(),
             image_cache: HashMap::new(),
@@ -196,8 +198,9 @@ pub fn write_docx(output_path: &Path, arena: &DocumentArena) -> Result<(), DocxE
     zip.start_file("word/styles.xml", opts)?;
     zip.write_all(styles_xml(arena.two_column).as_bytes())?;
 
+    let ordered_list_count = rels.next_ordered_num_id.saturating_sub(2).max(1);
     zip.start_file("word/numbering.xml", opts)?;
-    zip.write_all(numbering_xml().as_bytes())?;
+    zip.write_all(numbering_xml(ordered_list_count).as_bytes())?;
 
     zip.start_file("word/settings.xml", opts)?;
     zip.write_all(settings_xml().as_bytes())?;
@@ -255,6 +258,7 @@ fn build_document_xml(arena: &DocumentArena, rels: &mut RelRegistry) -> String {
         currently_two_col =
             arena.two_column && !block_is_full_width.first().copied().unwrap_or(false);
 
+        let mut active_ordered_num_id: Option<u32> = None;
         for (idx, block) in visible_blocks.iter().enumerate() {
             let want_two_col = arena.two_column && !block_is_full_width[idx];
             if arena.two_column && want_two_col != currently_two_col {
@@ -266,7 +270,34 @@ fn build_document_xml(arena: &DocumentArena, rels: &mut RelRegistry) -> String {
             match block {
                 CommittedBlock::Paragraph(par_id) => {
                     if let Some(par) = arena.paragraphs.get(par_id) {
-                        emit_paragraph(&mut out, par, arena, rels, None, in_narrow_col, None);
+                        let (ordered_num_id, in_active_list) = match par.role {
+                            BlockRole::ListItem { ordered: true, .. } => {
+                                let id = *active_ordered_num_id.get_or_insert_with(|| {
+                                    let id = rels.next_ordered_num_id;
+                                    rels.next_ordered_num_id += 1;
+                                    id
+                                });
+                                (Some(id), true)
+                            }
+                            BlockRole::ListContinuation { .. } => {
+                                (None, active_ordered_num_id.is_some())
+                            }
+                            _ => {
+                                active_ordered_num_id = None;
+                                (None, false)
+                            }
+                        };
+                        emit_paragraph(
+                            &mut out,
+                            par,
+                            arena,
+                            rels,
+                            None,
+                            in_narrow_col,
+                            None,
+                            ordered_num_id,
+                            in_active_list,
+                        );
                     }
                 }
                 CommittedBlock::DisplayMath { math_id, eqno } => {
@@ -280,10 +311,14 @@ fn build_document_xml(arena: &DocumentArena, rels: &mut RelRegistry) -> String {
                 }
                 CommittedBlock::Table(tbl_id) => {
                     if let Some(tbl) = arena.tables.get(tbl_id) {
+                        if !tbl.is_math_align {
+                            active_ordered_num_id = None;
+                        }
                         emit_table_or_math_align(&mut out, tbl, arena, rels, in_narrow_col);
                     }
                 }
                 CommittedBlock::Image(img_id) => {
+                    active_ordered_num_id = None;
                     if let Some(img) = arena.images.get(img_id) {
                         emit_standalone_image_paragraph(
                             &mut out,
@@ -655,6 +690,7 @@ fn is_author_layout_table(tbl: &CapturedTable) -> bool {
             || env_low.contains("author"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_paragraph(
     out: &mut String,
     par: &CapturedParagraph,
@@ -663,6 +699,8 @@ fn emit_paragraph(
     align_override: Option<CellAlign>,
     in_narrow_col: bool,
     cell_font_half_pt: Option<u32>,
+    ordered_num_id: Option<u32>,
+    in_active_list: bool,
 ) {
     if par.is_effectively_empty() && par.bookmarks.is_empty() {
         return;
@@ -688,14 +726,15 @@ fn emit_paragraph(
         BlockRole::Heading(2) => Some("Heading2"),
         BlockRole::Heading(3) => Some("Heading3"),
         BlockRole::Heading(_) => Some("Heading4"),
-        BlockRole::ListItem { .. } => None,
+        BlockRole::ListItem { .. } | BlockRole::ListContinuation { .. } => None,
         BlockRole::Caption => Some("Caption"),
         BlockRole::Quote => Some("Quote"),
         BlockRole::CodeBlock => Some("CodeBlock"),
         BlockRole::BibliographyItem => Some("BibliographyItem"),
     };
 
-    let has_list = matches!(par.role, BlockRole::ListItem { .. });
+    let has_list = matches!(par.role, BlockRole::ListItem { .. })
+        || (matches!(par.role, BlockRole::ListContinuation { .. }) && in_active_list);
     if style_id.is_some() || has_list || align_override.is_some() || is_image_only {
         out.push_str("<w:pPr>");
         if let Some(sid) = style_id {
@@ -703,14 +742,27 @@ fn emit_paragraph(
             out.push_str(sid);
             out.push_str("\"/>");
         }
-        if let BlockRole::ListItem { ordered, level } = par.role {
-            let num_id = if ordered { 2 } else { 1 };
-            let ilvl = level.min(3);
-            out.push_str("<w:numPr><w:ilvl w:val=\"");
-            out.push_str(&ilvl.to_string());
-            out.push_str("\"/><w:numId w:val=\"");
-            out.push_str(&num_id.to_string());
-            out.push_str("\"/></w:numPr>");
+        match par.role {
+            BlockRole::ListItem { ordered, level } => {
+                let num_id = if ordered {
+                    ordered_num_id.unwrap_or(2)
+                } else {
+                    1
+                };
+                let ilvl = level.min(3);
+                out.push_str("<w:numPr><w:ilvl w:val=\"");
+                out.push_str(&ilvl.to_string());
+                out.push_str("\"/><w:numId w:val=\"");
+                out.push_str(&num_id.to_string());
+                out.push_str("\"/></w:numPr>");
+            }
+            BlockRole::ListContinuation { level } if in_active_list => {
+                let left = 720 * (level.min(3) as u32 + 1);
+                out.push_str("<w:ind w:left=\"");
+                out.push_str(&left.to_string());
+                out.push_str("\"/>");
+            }
+            _ => {}
         }
         if let Some(al) = align_override {
             let jc = match al {
@@ -1050,7 +1102,7 @@ fn emit_table_or_math_align(
                     {
                         let mut author_par = par.clone();
                         author_par.role = BlockRole::Author;
-                        emit_paragraph(out, &author_par, arena, rels, None, in_narrow_col, None);
+                        emit_paragraph(out, &author_par, arena, rels, None, in_narrow_col, None, None, false);
                     }
                 }
             }
@@ -1271,6 +1323,8 @@ fn emit_table_or_math_align(
                                 Some(cell.align),
                                 in_narrow_col,
                                 cell_font_half_pt,
+                                None,
+                                false,
                             );
                             emitted_any = true;
                         }
