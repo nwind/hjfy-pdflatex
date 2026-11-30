@@ -35,6 +35,7 @@ pub const MATH_OP_MATRIX_ROW_END: u8 = 28;
 pub const MATH_OP_MATRIX_END: u8 = 29;
 pub const MATH_OP_EQNO: u8 = 30; // str=equation number text e.g. "(1)"
 pub const MATH_OP_TABLE_REF: u8 = 31; // a=tbl_id (captured \halign inside math: aligned/split/matrix/cases)
+pub const MATH_OP_MATH_REF: u8 = 32; // a=math_id (nested inline math inside sub_box: fleqn equation, \boxed, \colorbox)
 
 /// High-level semantic Math AST ready for OMML emission.
 #[derive(Debug, Clone, PartialEq)]
@@ -82,6 +83,9 @@ pub enum MathNode {
     /// Reference to a captured `CapturedTable` inside math (e.g. `\begin{aligned}`,
     /// `\begin{split}`, `\begin{gathered}`, `\begin{pmatrix}`, `\begin{cases}`).
     TableRef(u32),
+    /// Reference to a nested `CapturedMath` inside a math `sub_box` (e.g. `amsmath` `[fleqn]`
+    /// `\begin{equation}` wrapper `\hbox{$\displaystyle ...$ (8)}`, `\boxed{...}`, `\colorbox`).
+    MathRef(u32),
 }
 
 /// Complete captured math formula (inline or display).
@@ -189,6 +193,11 @@ impl MathTreeBuilder {
             MATH_OP_TABLE_REF => {
                 if a != 0 {
                     self.push_node(MathNode::TableRef(a));
+                }
+            }
+            MATH_OP_MATH_REF => {
+                if a != 0 {
+                    self.push_node(MathNode::MathRef(a));
                 }
             }
             MATH_OP_GROUP_START => {
@@ -489,6 +498,22 @@ impl MathTreeBuilder {
 fn is_nary_operator(s: &str) -> bool {
     matches!(
         s,
-        "∑" | "∏" | "∫" | "∮" | "⋃" | "⋂" | "⨄" | "⋀" | "⋁" | "∐" | "⨁" | "⨂" | "⨀" | "⊔"
+        "∑" | "∏"
+            | "∫"
+            | "∬"
+            | "∭"
+            | "∮"
+            | "⋃"
+            | "⋂"
+            | "⨄"
+            | "⋀"
+            | "⋁"
+            | "∐"
+            | "⨁"
+            | "⨂"
+            | "⨀"
+            | "⊔"
+            | "⨅"
+            | "⨆"
     )
 }

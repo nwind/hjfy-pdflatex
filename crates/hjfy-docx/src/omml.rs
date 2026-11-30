@@ -94,6 +94,19 @@ fn emit_nodes(
     is_display: bool,
     arena: Option<&DocumentArena>,
 ) {
+    emit_nodes_rec(out, nodes, is_display, arena, 0);
+}
+
+fn emit_nodes_rec(
+    out: &mut String,
+    nodes: &[MathNode],
+    is_display: bool,
+    arena: Option<&DocumentArena>,
+    ref_depth: u8,
+) {
+    if ref_depth > 8 {
+        return;
+    }
     let mut i = 0;
     while i < nodes.len() {
         // Fuse TeX `\not` (cmsy 0x36 = "̸" or "/") + relation symbol into canonical Unicode
@@ -113,7 +126,15 @@ fn emit_nodes(
             i += consumed;
             continue;
         }
-        emit_node(out, &nodes[i], is_display, arena);
+        if let MathNode::MathRef(mid) = &nodes[i] {
+            if let Some(ar) = arena
+                && let Some(nested) = ar.maths.get(mid)
+            {
+                emit_nodes_rec(out, &nested.nodes, is_display, arena, ref_depth + 1);
+            }
+        } else {
+            emit_node(out, &nodes[i], is_display, arena);
+        }
         i += 1;
     }
 }
@@ -332,6 +353,13 @@ fn emit_node(
                 emit_table_ref_omml(out, *tbl_id, ar);
             }
         }
+        MathNode::MathRef(mid) => {
+            if let Some(ar) = arena
+                && let Some(nested) = ar.maths.get(mid)
+            {
+                emit_nodes_rec(out, &nested.nodes, is_display, arena, 1);
+            }
+        }
     }
 }
 
@@ -527,5 +555,31 @@ mod tests {
         assert!(xml.contains("准确率"), "{xml}");
         assert!(xml.contains("<m:f><m:num><m:sSup>"), "{xml}");
         assert!(xml.contains("<m:nary><m:naryPr><m:chr m:val=\"∑\"/>"), "{xml}");
+    }
+
+    #[test]
+    fn expands_nested_math_ref_with_eqno() {
+        let mut inner_b = MathTreeBuilder::new(10, false);
+        inner_b.push_op(MATH_OP_ACCENT_START, 0x5F, 0, "cmr10");
+        inner_b.push_op(MATH_OP_SYMBOL, b'Q' as u32, (16 << 8) | 1, "cmmi10");
+        inner_b.push_op(MATH_OP_ACCENT_END, 0, 0, "");
+        inner_b.push_op(MATH_OP_SYMBOL, b'=' as u32, 19 << 8, "cmr10");
+        inner_b.push_op(MATH_OP_SYMBOL, b'L' as u32, (16 << 8) | 1, "cmmi10");
+        let inner = inner_b.finish();
+
+        let mut outer_b = MathTreeBuilder::new(11, true);
+        outer_b.push_op(MATH_OP_MATH_REF, 10, 0, "");
+        outer_b.push_op(MATH_OP_EQNO, 0, 0, "(8)");
+        let outer = outer_b.finish();
+
+        let mut arena = DocumentArena::default();
+        arena.maths.insert(10, inner);
+        arena.maths.insert(11, outer.clone());
+
+        let mut xml = String::new();
+        emit_display_omml_paragraph(&mut xml, &outer, true, Some(&arena));
+        assert!(xml.contains("<m:acc>"), "{xml}");
+        assert!(xml.contains("(8)"), "{xml}");
+        assert!(xml.contains("<w:tbl>"), "{xml}");
     }
 }

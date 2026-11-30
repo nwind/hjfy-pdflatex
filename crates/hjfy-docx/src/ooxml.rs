@@ -34,6 +34,7 @@ pub enum DocxError {
 }
 
 /// Complete frozen document snapshot handed to `write_docx`.
+#[derive(Default)]
 pub struct DocumentArena {
     pub paragraphs: HashMap<HandleId, CapturedParagraph>,
     pub maths: HashMap<HandleId, CapturedMath>,

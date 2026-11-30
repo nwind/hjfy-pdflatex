@@ -932,6 +932,25 @@ static inline uint32_t hjfy_docx_decode_omx_delim(const char *tfn, uint32_t ch) 
         if (ch >= 0x5C && ch <= 0x5F) return 0x230B; /* ⌋ */
         return 0;
     }
+    if (strstr(tfn, "MnSymbolE") != NULL || strstr(tfn, "mnsymbole") != NULL) {
+        if (ch <= 0x04) return '[';
+        if (ch >= 0x05 && ch <= 0x09) return ']';
+        if (ch >= 0x0A && ch <= 0x0E) return 0x230A; /* ⌊ */
+        if (ch >= 0x0F && ch <= 0x13) return 0x230B; /* ⌋ */
+        if (ch >= 0x14 && ch <= 0x18) return 0x2308; /* ⌈ */
+        if (ch >= 0x19 && ch <= 0x1D) return 0x2309; /* ⌉ */
+        if (ch >= 0x52 && ch <= 0x57) return '|';
+        if (ch >= 0x58 && ch <= 0x5D) return 0x2016; /* ‖ */
+        if (ch >= 0x60 && ch <= 0x64) return 0x27E8; /* ⟨ */
+        if (ch >= 0x65 && ch <= 0x69) return 0x27E9; /* ⟩ */
+        if (ch >= 0x7E && ch <= 0x82) return '/';
+        if (ch >= 0x83 && ch <= 0x87) return 0x2216; /* ∖ */
+        if (ch >= 0x88 && ch <= 0x8C) return '(';
+        if (ch >= 0x8D && ch <= 0x91) return ')';
+        if (ch >= 0x98 && ch <= 0x9C) return '{';
+        if (ch >= 0x9D && ch <= 0xA1) return '}';
+        return 0;
+    }
     switch (ch) {
     case 0x00: case 0x10: case 0x12: case 0x20: case 0x30: return '(';
     case 0x01: case 0x11: case 0x13: case 0x21: case 0x31: return ')';
@@ -963,7 +982,8 @@ static inline void hjfy_docx_extract_box_text_rec(halfword p, char *buf, size_t 
             hjfy_read_tex_font_name(f, tfn, sizeof(tfn));
             if (strstr(tfn, "cmex") != NULL || strstr(tfn, "lmex") != NULL
                 || strstr(tfn, "txex") != NULL || strstr(tfn, "pxex") != NULL
-                || strstr(tfn, "mathx") != NULL) {
+                || strstr(tfn, "mathx") != NULL
+                || strstr(tfn, "MnSymbolE") != NULL || strstr(tfn, "mnsymbole") != NULL) {
                 uint32_t d = hjfy_docx_decode_omx_delim(tfn, ch);
                 if (d != 0) {
                     hjfy_docx_append_utf8_buf(d, buf, pos, cap);
@@ -1019,7 +1039,8 @@ static inline void hjfy_docx_extract_box_text_rec(halfword p, char *buf, size_t 
                         char tfn[64];
                         hjfy_read_tex_font_name(f, tfn, sizeof(tfn));
                         if (strstr(tfn, "cmex") != NULL || strstr(tfn, "lmex") != NULL
-                            || strstr(tfn, "txex") != NULL || strstr(tfn, "mathx") != NULL) {
+                            || strstr(tfn, "txex") != NULL || strstr(tfn, "mathx") != NULL
+                            || strstr(tfn, "MnSymbolE") != NULL || strstr(tfn, "mnsymbole") != NULL) {
                             uint32_t d = hjfy_docx_decode_omx_delim(tfn, ch);
                             if (d != 0) {
                                 hjfy_docx_append_utf8_buf(d, buf, pos, cap);
@@ -1090,6 +1111,135 @@ static inline uint32_t hjfy_docx_find_table_anchor(halfword p, int depth) {
     return 0;
 }
 
+/* Find the first MATH anchor inside a box subtree (e.g. amsmath [fleqn] equation, \boxed, \colorbox). */
+static inline uint32_t hjfy_docx_find_math_anchor(halfword p, int depth) {
+    if (depth > 16) return 0;
+    while (p != -268435455L) {
+        if (p < himemmin) {
+            if (HJFY_NODE_IS_DOCX_ANCHOR(p) && HJFY_DOCX_ANCHOR_KIND(p) == HJFY_DOCX_ANCHOR_MATH) {
+                return HJFY_DOCX_ANCHOR_HANDLE(p);
+            }
+            quarterword t = zmem[p].hh.b0;
+            if (t == 0 || t == 1) {
+                uint32_t found = hjfy_docx_find_math_anchor(zmem[p + 5].hh.v.RH, depth + 1);
+                if (found != 0) return found;
+            }
+        }
+        p = zmem[p].hh.v.RH;
+    }
+    return 0;
+}
+
+static inline int hjfy_docx_looks_like_eqno(const char *s, size_t len) {
+    while (len > 0 && (s[0] == ' ' || s[0] == '\t')) { s++; len--; }
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t')) { len--; }
+    if (len < 3 || len > 24) return 0;
+    if (!((s[0] == '(' && s[len - 1] == ')') || (s[0] == '[' && s[len - 1] == ']'))) return 0;
+    int has_digit = 0;
+    for (size_t i = 1; i + 1 < len; i++) {
+        if (s[i] >= '0' && s[i] <= '9') { has_digit = 1; break; }
+    }
+    return has_digit;
+}
+
+static inline void hjfy_docx_flush_subbox_text(uint32_t math_id, char *buf, size_t *pos, int is_top_display, int emitted_math) {
+    if (*pos == 0) return;
+    if (is_top_display && emitted_math && hjfy_docx_looks_like_eqno(buf, *pos)) {
+        hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_EQNO, 0, 0, buf, *pos);
+    } else {
+        hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_TEXT, 0, 0, buf, *pos);
+    }
+    *pos = 0;
+    buf[0] = '\0';
+}
+
+/* Walk a math sub_box known to contain an embedded ANCHOR_MATH, emitting MATH_REF
+ * for embedded formulas while skipping their already-rendered hlist glyphs between
+ * math_on/math_off nodes and preserving non-math text or fleqn equation numbers. */
+static inline void hjfy_docx_walk_math_subbox(
+    uint32_t math_id,
+    halfword p,
+    int is_top_display,
+    int *emitted_math,
+    int depth
+) {
+    if (depth > 16) return;
+    int in_math = 0;
+    char txt[256];
+    size_t pos = 0;
+    txt[0] = '\0';
+    while (p != -268435455L) {
+        if (p >= himemmin) {
+            if (in_math == 0) {
+                uint32_t ch = (uint32_t)zmem[p].hh.b1;
+                if (ch >= 0x20 && ch <= 0x7E) {
+                    hjfy_docx_append_utf8_buf(ch, txt, &pos, sizeof(txt));
+                }
+            }
+        } else {
+            if (HJFY_NODE_IS_DOCX_ANCHOR(p)) {
+                uint8_t k = HJFY_DOCX_ANCHOR_KIND(p);
+                uint32_t h = HJFY_DOCX_ANCHOR_HANDLE(p);
+                if (k == HJFY_DOCX_ANCHOR_MATH && h != 0 && h != math_id) {
+                    hjfy_docx_flush_subbox_text(math_id, txt, &pos, is_top_display, *emitted_math);
+                    hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_MATH_REF, h, 0, NULL, 0);
+                    *emitted_math = 1;
+                } else if (k == HJFY_DOCX_ANCHOR_TABLE_START && h != 0) {
+                    hjfy_docx_flush_subbox_text(math_id, txt, &pos, is_top_display, *emitted_math);
+                    hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_TABLE_REF, h, 0, NULL, 0);
+                    *emitted_math = 1;
+                }
+            } else {
+                quarterword t = zmem[p].hh.b0;
+                if (t == 9) { /* math_node */
+                    if (zmem[p].hh.b1 == 0) in_math++;
+                    else if (in_math > 0) in_math--;
+                } else if (in_math == 0) {
+                    if (t == 0 || t == 1) {
+                        halfword inner = zmem[p + 5].hh.v.RH;
+                        uint32_t ntbl = hjfy_docx_find_table_anchor(inner, 0);
+                        if (ntbl != 0) {
+                            hjfy_docx_flush_subbox_text(math_id, txt, &pos, is_top_display, *emitted_math);
+                            hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_TABLE_REF, ntbl, 0, NULL, 0);
+                            *emitted_math = 1;
+                        } else if (hjfy_docx_find_math_anchor(inner, 0) != 0) {
+                            hjfy_docx_flush_subbox_text(math_id, txt, &pos, is_top_display, *emitted_math);
+                            hjfy_docx_walk_math_subbox(math_id, inner, is_top_display, emitted_math, depth + 1);
+                        } else {
+                            char btxt[256];
+                            btxt[0] = '\0';
+                            size_t bpos = 0;
+                            hjfy_docx_extract_box_text_rec(inner, btxt, &bpos, sizeof(btxt), 0);
+                            if (bpos > 0) {
+                                if (is_top_display && *emitted_math && hjfy_docx_looks_like_eqno(btxt, bpos)) {
+                                    hjfy_docx_flush_subbox_text(math_id, txt, &pos, is_top_display, *emitted_math);
+                                    hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_EQNO, 0, 0, btxt, bpos);
+                                } else {
+                                    for (size_t i = 0; i < bpos && pos + 1 < sizeof(txt); i++) {
+                                        txt[pos++] = btxt[i];
+                                    }
+                                    txt[pos] = '\0';
+                                }
+                            }
+                        }
+                    } else if (t == 6) { /* ligature_node */
+                        hjfy_docx_extract_box_text_rec(zmem[p + 1].hh.v.RH, txt, &pos, sizeof(txt), 0);
+                    } else if (HJFY_NODE_IS_CJK(p)) {
+                        hjfy_docx_append_utf8_buf(HJFY_NODE_CP(p), txt, &pos, sizeof(txt));
+                    } else if (t == 10) {
+                        halfword spec = zmem[p + 1].hh.v.LH;
+                        if (spec != -268435455L && zmem[spec + 1].cint > 65536 && pos > 0 && txt[pos - 1] != ' ') {
+                            hjfy_docx_append_utf8_buf(' ', txt, &pos, sizeof(txt));
+                        }
+                    }
+                }
+            }
+        }
+        p = zmem[p].hh.v.RH;
+    }
+    hjfy_docx_flush_subbox_text(math_id, txt, &pos, is_top_display, *emitted_math);
+}
+
 static inline void hjfy_docx_walk_math_field(uint32_t math_id, halfword field_addr, uint8_t noad_type, smallnumber style, int depth) {
     if (depth > 24) return;
     halfword mtype = zmem[field_addr].hh.v.RH;
@@ -1101,6 +1251,10 @@ static inline void hjfy_docx_walk_math_field(uint32_t math_id, halfword field_ad
             uint32_t nested_tbl = hjfy_docx_find_table_anchor(zmem[box + 5].hh.v.RH, 0);
             if (nested_tbl != 0) {
                 hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_TABLE_REF, nested_tbl, 0, NULL, 0);
+            } else if (hjfy_docx_find_math_anchor(zmem[box + 5].hh.v.RH, 0) != 0) {
+                int emitted_math = 0;
+                int is_top_display = (style == 0 && depth <= 2) ? 1 : 0;
+                hjfy_docx_walk_math_subbox(math_id, zmem[box + 5].hh.v.RH, is_top_display, &emitted_math, 0);
             } else {
                 char txt[512];
                 txt[0] = '\0';
