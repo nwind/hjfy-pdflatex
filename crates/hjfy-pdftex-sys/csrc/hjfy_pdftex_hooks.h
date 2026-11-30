@@ -917,8 +917,23 @@ static inline void hjfy_docx_extract_box_text_rec(halfword p, char *buf, size_t 
     if (depth > 12) return;
     while (p != -268435455L && *pos + 4 < cap) {
         if (p >= himemmin) {
+            internalfontnumber f = (internalfontnumber)zmem[p].hh.b0;
             uint32_t ch = (uint32_t)zmem[p].hh.b1;
-            if (ch >= 0x20 && ch <= 0x7E) {
+            char tfn[64];
+            hjfy_read_tex_font_name(f, tfn, sizeof(tfn));
+            if (strstr(tfn, "cmsy") != NULL || strstr(tfn, "txsy") != NULL || strstr(tfn, "lmsy") != NULL) {
+                uint32_t sym = 0;
+                if (ch == 0x79) sym = 0x2020;      /* † */
+                else if (ch == 0x7A) sym = 0x2021; /* ‡ */
+                else if (ch == 0x03) sym = 0x2217; /* ∗ */
+                else if (ch == 0x78) sym = 0x00A7; /* § */
+                else if (ch == 0x7B) sym = 0x00B6; /* ¶ */
+                else if (ch == 0x0F) sym = 0x2022; /* • */
+                else if (ch == 0x00) sym = 0x2212; /* − */
+                if (sym != 0) {
+                    hjfy_docx_append_utf8_buf(sym, buf, pos, cap);
+                }
+            } else if (ch >= 0x20 && ch <= 0x7E) {
                 hjfy_docx_append_utf8_buf(ch, buf, pos, cap);
             }
         } else {
@@ -1358,13 +1373,41 @@ static inline void hjfy_docx_walk_hlist_nodes(
                 const char *cjk_ser = HJFY_NODE_CJK_BOLD(p) ? "bx" : "";
                 const char *cjk_shp = HJFY_NODE_CJK_ITALIC(p) ? "it" : "";
                 hjfy_docx_par_push_char(par_id, cp, 1, "", cjk_fam, cjk_ser, cjk_shp, fsize);
-            } else if (t == 6) { /* ligature_node: emit resolved ligature glyph (--- -> —, fi -> fi) */
+            } else if (t == 6) { /* ligature_node: decode from original input lig_ptr (immune to autoinst TFM slot permutations) */
                 internalfontnumber f = (internalfontnumber)zmem[p + 1].hh.b0;
-                uint32_t ch = (uint32_t)zmem[p + 1].hh.b1;
                 char tfn[64];
                 hjfy_read_tex_font_name(f, tfn, sizeof(tfn));
                 scaled fsize = (f > 0) ? fontsize[f] : (10 * 65536);
-                hjfy_docx_par_push_char(par_id, ch, 0, tfn, "", "", "", fsize);
+                unsigned char raw[8];
+                size_t raw_len = 0;
+                halfword lp = zmem[p + 1].hh.v.RH;
+                while (lp != -268435455L && lp >= himemmin && raw_len < sizeof(raw)) {
+                    raw[raw_len++] = (unsigned char)zmem[lp].hh.b1;
+                    lp = zmem[lp].hh.v.RH;
+                }
+                uint32_t punct_cp = 0;
+                if (raw_len == 3 && raw[0] == '-' && raw[1] == '-' && raw[2] == '-') {
+                    punct_cp = 0x2014; /* — */
+                } else if (raw_len == 2) {
+                    if (raw[0] == '-' && raw[1] == '-') punct_cp = 0x2013;       /* – */
+                    else if (raw[0] == '\'' && raw[1] == '\'') punct_cp = 0x201D; /* ” */
+                    else if (raw[0] == '`' && raw[1] == '`') punct_cp = 0x201C;   /* “ */
+                    else if (raw[0] == ',' && raw[1] == ',') punct_cp = 0x201E;   /* „ */
+                    else if (raw[0] == '<' && raw[1] == '<') punct_cp = 0x00AB;   /* « */
+                    else if (raw[0] == '>' && raw[1] == '>') punct_cp = 0x00BB;   /* » */
+                    else if (raw[0] == '!' && raw[1] == '`') punct_cp = 0x00A1;   /* ¡ */
+                    else if (raw[0] == '?' && raw[1] == '`') punct_cp = 0x00BF;   /* ¿ */
+                }
+                if (punct_cp != 0) {
+                    hjfy_docx_par_push_char(par_id, punct_cp, 0, tfn, "", "", "", fsize);
+                } else if (raw_len > 0) {
+                    for (size_t li = 0; li < raw_len; ++li) {
+                        hjfy_docx_par_push_char(par_id, (uint32_t)raw[li], 0, tfn, "", "", "", fsize);
+                    }
+                } else {
+                    uint32_t ch = (uint32_t)zmem[p + 1].hh.b1;
+                    hjfy_docx_par_push_char(par_id, ch, 0, tfn, "", "", "", fsize);
+                }
             } else if (t == 10) { /* glue_node */
                 halfword spec = zmem[p + 1].hh.v.LH;
                 if (spec != -268435455L && zmem[spec + 1].cint >= 65536) { /* >= 1.0pt (covers 7-8pt footnote/bib spaces) */
@@ -1378,8 +1421,8 @@ static inline void hjfy_docx_walk_hlist_nodes(
                     scaled next_w = enclosing_w;
                     scaled next_h = enclosing_h;
                     /* graphicx \Gscale@box wraps \rlap{\pdfrefximage} (0pt) inside an \hbox of the
-                     * exact target scaled width (> 36pt); preserve that positive enclosing width. */
-                    if (bw > 36 * 65536 && (next_w <= 0 || bw < next_w)) {
+                     * exact target scaled width (> 4pt, including 10pt inline icons); preserve it. */
+                    if (bw > 4 * 65536 && (next_w <= 0 || bw < next_w)) {
                         next_w = bw;
                         next_h = bh;
                     }
@@ -1773,7 +1816,7 @@ static inline void hjfy_docx_walk_shipout_rec(halfword p, scaled enclosing_w, sc
                         scaled bh = zmem[p + 3].cint + zmem[p + 2].cint;
                         scaled next_w = enclosing_w;
                         scaled next_h = enclosing_h;
-                        if (bw > 36 * 65536 && (next_w <= 0 || bw < next_w)) {
+                        if (bw > 4 * 65536 && (next_w <= 0 || bw < next_w)) {
                             next_w = bw;
                             next_h = bh;
                         }
@@ -1808,24 +1851,53 @@ static inline void hjfy_docx_walk_shipout_rec(halfword p, scaled enclosing_w, sc
     }
 }
 
-/* Check LaTeX2e's `\if@twocolumn` by comparing its eqtb entry directly against `\iftrue`. */
+/* Helper to check if two TeX control sequences share the exact same eqtb definition. */
+static inline int hjfy_docx_cs_equals(const char *a, size_t alen, const char *b, size_t blen) {
+    integer start = last + 1;
+    if (start + (integer)alen + 4 >= bufsize || start + (integer)blen + 4 >= bufsize) {
+        return 0;
+    }
+    for (size_t i = 0; i < alen; ++i) buffer[start + (integer)i] = (ASCIIcode)(unsigned char)a[i];
+    halfword csa = idlookup(start, (integer)alen);
+    for (size_t i = 0; i < blen; ++i) buffer[start + (integer)i] = (ASCIIcode)(unsigned char)b[i];
+    halfword csb = idlookup(start, (integer)blen);
+    if (csa != 0 && csa != 15524 && csb != 0 && csb != 15524) {
+        return zeqtb[csa].hh.b0 == zeqtb[csb].hh.b0
+            && zeqtb[csa].hh.v.RH == zeqtb[csb].hh.v.RH;
+    }
+    return 0;
+}
+
+/* Read a TeX dimen register by control sequence name (e.g. "columnwidth", "textwidth"). */
+static inline scaled hjfy_docx_read_dimen_cs(const char *name, size_t nlen) {
+    integer start = last + 1;
+    if (start + (integer)nlen + 4 >= bufsize) return 0;
+    for (size_t i = 0; i < nlen; ++i) buffer[start + (integer)i] = (ASCIIcode)(unsigned char)name[i];
+    halfword cs = idlookup(start, (integer)nlen);
+    if (cs == 0 || cs == 15524) return 0;
+    /* Both primitive dimens (\hsize) and \dimendef registers (\columnwidth, \textwidth)
+     * use assign_dimen (cmd=74) with RH pointing directly into zeqtb[]. */
+    if (zeqtb[cs].hh.b0 == 74) {
+        halfword idx = zeqtb[cs].hh.v.RH;
+        if (idx >= 29900 && idx <= 30200) {
+            return zeqtb[idx].cint;
+        }
+    }
+    return 0;
+}
+
+/* Check LaTeX2e's `\if@twocolumn` == `\iftrue`, REVTeX4's `\twocolumn@sw`,
+ * or universal column geometry (`\columnwidth < 0.6 * \textwidth`). */
 static inline int hjfy_docx_is_latex_twocolumn(void) {
     boolean saved_no_new = nonewcontrolsequence;
     nonewcontrolsequence = true;
-    int is_two = 0;
-    const char *n1 = "if@twocolumn";
-    const char *n2 = "iftrue";
-    integer start = last + 1;
-    if (start + 24 < bufsize) {
-        for (size_t i = 0; i < 12; ++i) buffer[start + (integer)i] = (ASCIIcode)(unsigned char)n1[i];
-        halfword cs_tc = idlookup(start, 12);
-        for (size_t i = 0; i < 6; ++i) buffer[start + (integer)i] = (ASCIIcode)(unsigned char)n2[i];
-        halfword cs_tr = idlookup(start, 6);
-        if (cs_tc != 0 && cs_tc != 15524 && cs_tr != 0 && cs_tr != 15524) {
-            if (zeqtb[cs_tc].hh.b0 == zeqtb[cs_tr].hh.b0
-                && zeqtb[cs_tc].hh.v.RH == zeqtb[cs_tr].hh.v.RH) {
-                is_two = 1;
-            }
+    int is_two = hjfy_docx_cs_equals("if@twocolumn", 12, "iftrue", 6)
+              || hjfy_docx_cs_equals("twocolumn@sw", 12, "@firstoftwo", 11);
+    if (!is_two) {
+        scaled colw = hjfy_docx_read_dimen_cs("columnwidth", 11);
+        scaled txtw = hjfy_docx_read_dimen_cs("textwidth", 9);
+        if (txtw > 360 * 65536 && colw > 120 * 65536 && (int64_t)colw * 10 < (int64_t)txtw * 6) {
+            is_two = 1;
         }
     }
     nonewcontrolsequence = saved_no_new;

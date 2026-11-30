@@ -41,10 +41,27 @@ pub fn decode_text_char(cp: u32, is_cjk: bool, tex_font_name: &str) -> Option<St
         return Some(ch.to_string());
     }
 
-    let enc = detect_text_encoding(tex_font_name);
+    let lower = tex_font_name.to_ascii_lowercase();
     let b = cp as u8;
-    let is_tt = tex_font_name.to_ascii_lowercase().contains("tt")
-        || tex_font_name.to_ascii_lowercase().contains("pcr");
+
+    // Text-mode Zapf Dingbats (`pzdr`, `pzd`, e.g. IEEEtran compsoc diamond ornament `\char70`)
+    if lower.starts_with("pzd") || lower.contains("ding") {
+        return decode_pzd(b).map(str::to_owned);
+    }
+
+    // Text-mode TeX math symbol fonts (`cmsy`, `txsy`, `pxsy`, `lmsy`, `ntxsy`,
+    // e.g. revtex author footnote markers `†` = 0x79, `‡` = 0x7A, `§` = 0x78)
+    if lower.contains("cmsy")
+        || lower.contains("txsy")
+        || lower.contains("pxsy")
+        || lower.contains("lmsy")
+        || lower.contains("ntxsy")
+    {
+        return decode_text_oms(b).map(str::to_owned);
+    }
+
+    let enc = detect_text_encoding(tex_font_name);
+    let is_tt = lower.contains("tt") || lower.contains("pcr") || lower.contains("zi4");
 
     match enc {
         TexTextEncoding::Ot1 => decode_ot1(b, is_tt).map(str::to_owned),
@@ -430,6 +447,52 @@ fn decode_t1(b: u8) -> Option<&'static str> {
         0xFD => Some("ý"),
         0xFE => Some("þ"),
         0xFF => Some("ß"),
+    }
+}
+
+fn decode_pzd(b: u8) -> Option<&'static str> {
+    match b {
+        0x33 => Some("✓"),
+        0x34 => Some("✔"),
+        0x35 => Some("✕"),
+        0x36 => Some("✖"),
+        0x37 => Some("✗"),
+        0x38 => Some("✘"),
+        0x46 => Some("❖"),
+        0x48 => Some("★"),
+        0x49 => Some("☆"),
+        0x6C => Some("●"),
+        0x6D => Some("❍"),
+        0x6E => Some("■"),
+        0x75 => Some("◆"),
+        _ => None,
+    }
+}
+
+fn decode_text_oms(b: u8) -> Option<&'static str> {
+    match b {
+        0x00 => Some("−"),
+        0x01 => Some("·"),
+        0x02 => Some("×"),
+        0x03 => Some("∗"),
+        0x04 => Some("÷"),
+        0x05 => Some("⋄"),
+        0x06 => Some("±"),
+        0x07 => Some("∓"),
+        0x0E => Some("∘"),
+        0x0F => Some("•"),
+        0x21 => Some("→"),
+        0x20 => Some("←"),
+        0x31 => Some("∞"),
+        0x78 => Some("§"),
+        0x79 => Some("†"),
+        0x7A => Some("‡"),
+        0x7B => Some("¶"),
+        0x7C => Some("♣"),
+        0x7D => Some("♢"),
+        0x7E => Some("♡"),
+        0x7F => Some("♠"),
+        _ => ascii_str(b),
     }
 }
 

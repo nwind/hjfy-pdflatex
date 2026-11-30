@@ -776,6 +776,11 @@ fn refine_paragraph_post_capture(par: &mut CapturedParagraph) {
 
 fn promote_role_from_bookmarks(par: &mut CapturedParagraph) {
     if par.role == BlockRole::Paragraph && !par.is_restricted_cell {
+        // Avoid promoting long run-in subsection paragraphs (e.g. `amsart` `\subsection`)
+        // into full bold Heading blocks.
+        if par.plain_text().trim().chars().count() > 140 {
+            return;
+        }
         for bm in &par.bookmarks {
             if bm.starts_with("chapter.") {
                 par.role = BlockRole::Heading(1);

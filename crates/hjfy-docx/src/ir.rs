@@ -45,20 +45,73 @@ impl RunStyle {
         let bold = ser_l.contains('b')
             || tfn_l.contains("bx")
             || tfn_l.contains("bf")
-            || tfn_l.contains("bold");
+            || tfn_l.contains("bold")
+            || tfn_l.contains("tb-")
+            || tfn_l.contains("tbi-")
+            || tfn_l.contains("mb-")
+            || tfn_l.contains("bi-")
+            || tfn_l.contains("-bd")
+            || tfn_l.contains("ptmb")
+            || tfn_l.contains("phvb")
+            || tfn_l.contains("pplb")
+            || tfn_l.contains("ecbi")
+            || tfn_l.contains("ecbl")
+            || tfn_l.ends_with("b8t")
+            || tfn_l.ends_with("b7t")
+            || tfn_l.ends_with("bi8t")
+            || tfn_l.ends_with("bi7t");
         let italic = shp_l == "it"
             || shp_l == "sl"
-            || tfn_l.contains("ti")
-            || tfn_l.contains("sl")
-            || tfn_l.contains("it");
+            || shp_l == "scit"
+            || shp_l == "scsl"
+            || tfn_l.contains("italic")
+            || tfn_l.contains("oblique")
+            || tfn_l.contains("cmti")
+            || tfn_l.contains("cmsl")
+            || tfn_l.contains("cmbi")
+            || tfn_l.contains("ecti")
+            || tfn_l.contains("ecsl")
+            || tfn_l.contains("ecbi")
+            || tfn_l.contains("lmti")
+            || tfn_l.contains("lmsl")
+            || tfn_l.contains("lmbi")
+            || tfn_l.contains("ptmri")
+            || tfn_l.contains("ptmbi")
+            || tfn_l.contains("ptmro")
+            || tfn_l.contains("phvro")
+            || tfn_l.contains("phvbo")
+            || tfn_l.contains("pplri")
+            || tfn_l.contains("pplbi")
+            || tfn_l.contains("ti-")
+            || tfn_l.contains("tbi-")
+            || tfn_l.contains("-it")
+            || tfn_l.contains("-sl")
+            || tfn_l.contains("ri8t")
+            || tfn_l.contains("ro8t")
+            || tfn_l.contains("bi8t")
+            || tfn_l.contains("ri7t")
+            || tfn_l.contains("bi7t")
+            || tfn_l.ends_with("ti")
+            || tfn_l.ends_with("tbi")
+            || tfn_l.ends_with("ri")
+            || tfn_l.ends_with("sl");
         let monospace = fam_l.contains("tt")
             || fam_l.contains("mono")
             || fam_l.contains("pcr")
+            || fam_l.contains("zi4")
             || tfn_l.contains("cmtt")
             || tfn_l.contains("ectt")
             || tfn_l.contains("lmtt")
-            || tfn_l.contains("pcrr");
-        let small_caps = shp_l == "sc" || tfn_l.contains("csc");
+            || tfn_l.contains("lmvtt")
+            || tfn_l.contains("txtt")
+            || tfn_l.contains("pxtt")
+            || tfn_l.contains("pcrr")
+            || tfn_l.contains("zi4")
+            || tfn_l.contains("inconsolata")
+            || tfn_l.contains("beramono")
+            || tfn_l.contains("mono")
+            || tfn_l.contains("courier");
+        let small_caps = shp_l == "sc" || shp_l == "scit" || tfn_l.contains("csc") || tfn_l.contains("-sc-");
 
         // 1 TeX pt = 65536 sp; Word w:sz is in half-points (10pt = 20).
         let font_size_half_pt = if font_size_sp > 0 {

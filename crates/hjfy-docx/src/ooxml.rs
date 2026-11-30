@@ -158,11 +158,23 @@ pub fn write_docx(output_path: &Path, arena: &DocumentArena) -> Result<(), DocxE
     let mut rels = RelRegistry::new();
     let document_xml = build_document_xml(arena, &mut rels);
     let has_footnotes = !rels.committed_footnotes.is_empty();
+    let mut fn_rels = RelRegistry::new();
+    fn_rels.next_media_idx = rels.next_media_idx;
     let footnotes_xml = if has_footnotes {
-        Some(build_footnotes_xml(arena, &mut rels))
+        Some(build_footnotes_xml(
+            arena,
+            &rels.committed_footnotes,
+            &mut fn_rels,
+        ))
     } else {
         None
     };
+    if fn_rels.has_png {
+        rels.has_png = true;
+    }
+    if fn_rels.has_jpeg {
+        rels.has_jpeg = true;
+    }
 
     let file = File::create(output_path)?;
     let mut zip = zip::ZipWriter::new(file);
@@ -192,10 +204,14 @@ pub fn write_docx(output_path: &Path, arena: &DocumentArena) -> Result<(), DocxE
     if let Some(fn_xml) = footnotes_xml {
         zip.start_file("word/footnotes.xml", opts)?;
         zip.write_all(fn_xml.as_bytes())?;
+        if !fn_rels.rels.is_empty() {
+            zip.start_file("word/_rels/footnotes.xml.rels", opts)?;
+            zip.write_all(build_part_rels_xml(&fn_rels).as_bytes())?;
+        }
     }
 
     let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-    for (zip_path, bytes) in &rels.media_files {
+    for (zip_path, bytes) in rels.media_files.iter().chain(fn_rels.media_files.iter()) {
         zip.start_file(zip_path, stored)?;
         zip.write_all(bytes)?;
     }
@@ -622,7 +638,15 @@ fn emit_inline(
         }
         InlineNode::Math { math_id, .. } => {
             if let Some(math) = arena.maths.get(math_id) {
-                emit_inline_omml(out, math, Some(arena));
+                if let Some(url_text) = try_extract_url_math_text(math, false) {
+                    let style = RunStyle {
+                        monospace: true,
+                        ..Default::default()
+                    };
+                    emit_text_run(out, &url_text, &style, false, false, size_override);
+                } else {
+                    emit_inline_omml(out, math, Some(arena));
+                }
             }
         }
         InlineNode::Image { image_id } => {
@@ -637,6 +661,7 @@ fn emit_inline(
             out.push_str("\"/></w:r>");
         }
         InlineNode::Hyperlink { target, children } => {
+            let is_external = matches!(target, LinkTarget::External(_));
             match target {
                 LinkTarget::External(uri) => {
                     let rid = rels.add_hyperlink(uri);
@@ -661,6 +686,19 @@ fn emit_inline(
                             true,
                             size_override,
                         );
+                    }
+                    InlineNode::Math { math_id, .. } if is_external => {
+                        if let Some(math) = arena.maths.get(math_id) {
+                            if let Some(url_text) = try_extract_url_math_text(math, true) {
+                                let style = RunStyle {
+                                    monospace: true,
+                                    ..Default::default()
+                                };
+                                emit_text_run(out, &url_text, &style, false, true, size_override);
+                            } else {
+                                emit_inline_omml(out, math, Some(arena));
+                            }
+                        }
                     }
                     other => emit_inline(
                         out,
@@ -1117,7 +1155,55 @@ fn emit_image_run(
     out.push_str("</pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>");
 }
 
-fn build_footnotes_xml(arena: &DocumentArena, rels: &mut RelRegistry) -> String {
+/// Detects `url.sty`'s math-mode URL trick (`\url{https://...}` typeset as inline math
+/// symbols/text) and extracts clean plain ASCII text (converting math minus `−` back to `-`).
+fn try_extract_url_math_text(
+    math: &crate::math_noad::CapturedMath,
+    in_external_link: bool,
+) -> Option<String> {
+    if math.nodes.is_empty() {
+        return None;
+    }
+    let mut s = String::new();
+    for node in &math.nodes {
+        match node {
+            crate::math_noad::MathNode::Symbol { text, .. }
+            | crate::math_noad::MathNode::Text(text) => {
+                for ch in text.chars() {
+                    if ch == '−' || ch == '–' {
+                        s.push('-');
+                    } else if ch.is_ascii() && !ch.is_ascii_control() {
+                        s.push(ch);
+                    } else {
+                        return None;
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if in_external_link
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("mailto:")
+        || trimmed.starts_with("ftp://")
+        || trimmed.starts_with("www.")
+    {
+        Some(s)
+    } else {
+        None
+    }
+}
+
+fn build_footnotes_xml(
+    arena: &DocumentArena,
+    committed_footnotes: &[(u32, HandleId)],
+    fn_rels: &mut RelRegistry,
+) -> String {
     let mut out = String::with_capacity(4096);
     out.push_str(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -1132,8 +1218,7 @@ fn build_footnotes_xml(arena: &DocumentArena, rels: &mut RelRegistry) -> String 
   </w:footnote>"#,
     );
 
-    let items: Vec<(u32, HandleId)> = rels.committed_footnotes.clone();
-    for (docx_id, fn_handle) in items {
+    for &(docx_id, fn_handle) in committed_footnotes {
         out.push_str("<w:footnote w:id=\"");
         out.push_str(&docx_id.to_string());
         out.push_str("\">");
@@ -1147,7 +1232,7 @@ fn build_footnotes_xml(arena: &DocumentArena, rels: &mut RelRegistry) -> String 
                         first = false;
                     }
                     for inl in &par.inlines {
-                        emit_inline(&mut out, inl, arena, rels, false, false, None);
+                        emit_inline(&mut out, inl, arena, fn_rels, false, false, None);
                     }
                     out.push_str("</w:p>");
                 }
@@ -1162,6 +1247,28 @@ fn build_footnotes_xml(arena: &DocumentArena, rels: &mut RelRegistry) -> String 
     }
 
     out.push_str("</w:footnotes>");
+    out
+}
+
+fn build_part_rels_xml(rels: &RelRegistry) -> String {
+    let mut out = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+    );
+    for (rid, rel_type, target, is_ext) in &rels.rels {
+        out.push_str("\n  <Relationship Id=\"");
+        out.push_str(rid);
+        out.push_str("\" Type=\"");
+        out.push_str(rel_type);
+        out.push_str("\" Target=\"");
+        push_xml_escaped(&mut out, target);
+        out.push('"');
+        if *is_ext {
+            out.push_str(" TargetMode=\"External\"");
+        }
+        out.push_str("/>");
+    }
+    out.push_str("\n</Relationships>\n");
     out
 }
 
