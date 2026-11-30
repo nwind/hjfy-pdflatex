@@ -1066,6 +1066,46 @@ static inline int hjfy_docx_box_bracefill_kind(halfword p, int depth) {
     return 0;
 }
 
+static inline int hjfy_docx_is_ts1_font(const char *tfn) {
+    if (!tfn || tfn[0] == '\0') return 0;
+    char low[64];
+    size_t len = 0;
+    while (tfn[len] && len + 1 < sizeof(low)) {
+        char c = tfn[len];
+        low[len++] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+    }
+    low[len] = '\0';
+    if (len >= 2 && low[0] == 't' && low[1] == 'c') return 1;
+    if (strstr(low, "-ts1") != NULL || strstr(low, "ts1-") != NULL) return 1;
+    if (len >= 2 && low[len - 1] == 'c' && (low[len - 2] == '8' || low[len - 2] == '9')) return 1;
+    return 0;
+}
+
+static inline uint32_t hjfy_docx_decode_ts1_char(uint32_t ch) {
+    switch (ch) {
+    case 0x18: return 0x2190; /* ← */
+    case 0x19: return 0x2192; /* → */
+    case 0x3C: return 0x27E8; /* ⟨ */
+    case 0x3D: return 0x2212; /* − \textminus */
+    case 0x3E: return 0x27E9; /* ⟩ */
+    case 0x5E: return 0x2191; /* ↑ */
+    case 0x5F: return 0x2193; /* ↓ */
+    case 0x84: return 0x2020; /* † */
+    case 0x85: return 0x2021; /* ‡ */
+    case 0x88: case 0x8B: return 0x2022; /* • */
+    case 0xA7: return 0x00A7; /* § */
+    case 0xA9: return 0x00A9; /* © */
+    case 0xAE: return 0x00AE; /* ® */
+    case 0xB0: return 0x00B0; /* ° */
+    case 0xB1: return 0x00B1; /* ± */
+    case 0xB5: return 0x00B5; /* µ */
+    case 0xD6: return 0x00D7; /* × */
+    case 0xF6: return 0x00F7; /* ÷ */
+    default:
+        return (ch >= 0x20 && ch <= 0x7E) ? ch : 0;
+    }
+}
+
 static inline void hjfy_docx_extract_box_text_rec(halfword p, char *buf, size_t *pos, size_t cap, int depth) {
     if (depth > 12) return;
     while (p != -268435455L && *pos + 4 < cap) {
@@ -1134,6 +1174,11 @@ static inline void hjfy_docx_extract_box_text_rec(halfword p, char *buf, size_t 
                 else if (ch == 0x38) sym = 0x2718; /* ✘ \XSolidBold / \ding{56} */
                 else if (ch == 0x46) sym = 0x2726; /* ✦ \ding{70} */
                 else if (ch == 0x48) sym = 0x2605; /* ★ \ding{72} */
+                if (sym != 0) {
+                    hjfy_docx_append_utf8_buf(sym, buf, pos, cap);
+                }
+            } else if (hjfy_docx_is_ts1_font(tfn)) {
+                uint32_t sym = hjfy_docx_decode_ts1_char(ch);
                 if (sym != 0) {
                     hjfy_docx_append_utf8_buf(sym, buf, pos, cap);
                 }
@@ -1289,8 +1334,15 @@ static inline void hjfy_docx_walk_math_subbox(
                 uint32_t ch = (uint32_t)zmem[p].hh.b1;
                 char tfn[64];
                 hjfy_read_tex_font_name(f, tfn, sizeof(tfn));
-                if (!hjfy_docx_is_omx_font(tfn) && ch >= 0x20 && ch <= 0x7E) {
-                    hjfy_docx_append_utf8_buf(ch, txt, &pos, sizeof(txt));
+                if (!hjfy_docx_is_omx_font(tfn)) {
+                    if (hjfy_docx_is_ts1_font(tfn)) {
+                        uint32_t sym = hjfy_docx_decode_ts1_char(ch);
+                        if (sym != 0) {
+                            hjfy_docx_append_utf8_buf(sym, txt, &pos, sizeof(txt));
+                        }
+                    } else if (ch >= 0x20 && ch <= 0x7E) {
+                        hjfy_docx_append_utf8_buf(ch, txt, &pos, sizeof(txt));
+                    }
                 }
             }
         } else {
