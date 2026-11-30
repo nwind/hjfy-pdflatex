@@ -30,6 +30,16 @@ pub fn detect_text_encoding(tex_font_name: &str) -> TexTextEncoding {
     TexTextEncoding::Ot1
 }
 
+fn is_typewriter_font(lower: &str) -> bool {
+    lower.contains("tt")
+        || lower.contains("pcr")
+        || lower.contains("zi4")
+        || lower.contains("mono")
+        || lower.starts_with("fvm")
+        || lower.starts_with("bvm")
+        || lower.contains("courier")
+}
+
 /// Decodes a single character emitted from TeX horizontal mode into Unicode.
 /// When `is_cjk` is true, `cp` is already a Unicode scalar value.
 pub fn decode_text_char(cp: u32, is_cjk: bool, tex_font_name: &str) -> Option<String> {
@@ -61,7 +71,7 @@ pub fn decode_text_char(cp: u32, is_cjk: bool, tex_font_name: &str) -> Option<St
     }
 
     let enc = detect_text_encoding(tex_font_name);
-    let is_tt = lower.contains("tt") || lower.contains("pcr") || lower.contains("zi4");
+    let is_tt = is_typewriter_font(&lower);
 
     match enc {
         TexTextEncoding::Ot1 => decode_ot1(b, is_tt).map(str::to_owned),
@@ -77,7 +87,14 @@ pub fn is_accent_slot(cp: u32, tex_font_name: &str) -> bool {
         return false;
     }
     let b = cp as u8;
+    let lower = tex_font_name.to_ascii_lowercase();
+    let is_tt = is_typewriter_font(&lower);
     match detect_text_encoding(tex_font_name) {
+        // In OT1 typewriter fonts (cmtt, pcrr7t, lmtt, zi4), 0x20..=0x7E are literal
+        // ASCII glyphs (`^`, `_`, `}`, `~`), never standalone combining accents.
+        TexTextEncoding::Ot1 if is_tt => {
+            matches!(b, 0x12 | 0x13 | 0x14 | 0x15 | 0x16 | 0x17 | 0x18 | 0x7F)
+        }
         TexTextEncoding::Ot1 => matches!(
             b,
             0x12 | 0x13 | 0x14 | 0x15 | 0x16 | 0x17 | 0x18 | 0x5E | 0x5F | 0x7D | 0x7E | 0x7F
@@ -582,5 +599,12 @@ mod tests {
             decode_text_char('中' as u32, true, "ecrm1000").as_deref(),
             Some("中")
         );
+        // OT1 typewriter fonts treat `_` (0x5F), `^` (0x5E), `}` (0x7D), `~` (0x7E) as literal ASCII
+        assert!(!is_accent_slot(b'_' as u32, "cmtt10"));
+        assert!(!is_accent_slot(b'^' as u32, "pcrr7t"));
+        assert!(!is_accent_slot(b'}' as u32, "cmtt10"));
+        assert!(!is_accent_slot(b'~' as u32, "cmtt10"));
+        assert!(is_accent_slot(0x5F, "cmr10"));
+        assert_eq!(decode_text_char(b'_' as u32, false, "cmtt10").as_deref(), Some("_"));
     }
 }
