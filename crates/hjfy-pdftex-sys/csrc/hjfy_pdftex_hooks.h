@@ -981,6 +981,7 @@ static inline int hjfy_docx_is_omx_font(const char *tfn) {
         || strstr(tfn, "ntxex") != NULL
         || strstr(tfn, "mathex") != NULL
         || strstr(tfn, "mathx") != NULL
+        || strstr(tfn, "7v") != NULL
         || strstr(tfn, "fourier-mex") != NULL
         || strstr(tfn, "MnSymbolE") != NULL
         || strstr(tfn, "mnsymbole") != NULL;
@@ -1211,7 +1212,7 @@ static inline void hjfy_docx_walk_math_subbox(
     int *emitted_math,
     int depth
 ) {
-    if (depth > 16) return;
+    if (depth > 16 || depth < -16) return;
     int in_math = 0;
     char txt[256];
     size_t pos = 0;
@@ -1541,7 +1542,7 @@ static inline uint32_t hjfy_docx_capture_mlist(halfword mlist, smallnumber style
 
 /* Collect footnote paragraph anchor IDs inside an insert_node vertical list. */
 static inline void hjfy_docx_collect_anchors_in_list(halfword p, uint32_t *out_ids, size_t *out_cnt, size_t max_cnt, int *has_non_par, int depth) {
-    if (depth > 16) return;
+    if (depth > 16 || depth < -16) return;
     while (p != -268435455L) {
         if (p < himemmin) {
             if (HJFY_NODE_IS_DOCX_ANCHOR(p)) {
@@ -1642,7 +1643,7 @@ static inline void hjfy_docx_walk_hlist_nodes(
     scaled enclosing_h,
     int depth
 ) {
-    if (depth > 16) return;
+    if (depth > 16 || depth < -16) return;
     while (p != -268435455L) {
         if (p >= himemmin) {
             if (!*in_inline_math) {
@@ -1727,18 +1728,21 @@ static inline void hjfy_docx_walk_hlist_nodes(
                     uint32_t ch = (uint32_t)zmem[p + 1].hh.b1;
                     hjfy_docx_par_push_char(par_id, ch, 0, tfn, "", "", "", fsize);
                 }
-            } else if (t == 10) { /* glue_node: natural >= 1pt OR stretchable \hfil/\hfill/\dotfill */
-                halfword spec = zmem[p + 1].hh.v.LH;
-                if (spec != -268435455L
-                    && (zmem[spec + 1].cint >= 65536
-                        || (zmem[spec].hh.b0 > 0 && zmem[spec + 2].cint > 0))) {
-                    hjfy_docx_par_push_space(par_id);
+            } else if (t == 10) { /* glue_node: skip \leaders and \hss inside 0pt \rlap/\llap boxes (depth < 0); keep top-level \SOUL@uleveryspace leaders */
+                int in_zero_box = (depth < 0);
+                if (!(in_zero_box && zmem[p].hh.b1 >= 100)) {
+                    halfword spec = zmem[p + 1].hh.v.LH;
+                    if (spec != -268435455L
+                        && (zmem[spec + 1].cint >= 65536
+                            || (!in_zero_box && zmem[spec].hh.b0 > 0 && zmem[spec + 2].cint > 0))) {
+                        hjfy_docx_par_push_space(par_id);
+                    }
                 }
             } else if (t == 11) { /* kern_node: treat wide explicit spacing (\quad / \enspace >= 4pt) as space */
                 if (zmem[p + 1].cint >= 262144) {
                     hjfy_docx_par_push_space(par_id);
                 }
-            } else if (t == 0) { /* nested hlist_node (e.g. \mbox, accent box, \Gscale@box) */
+            } else if (t == 0) { /* nested hlist_node (e.g. \mbox, accent box, \Gscale@box, \rlap) */
                 halfword inner = zmem[p + 5].hh.v.RH;
                 if (inner != -268435455L) {
                     scaled bw = zmem[p + 1].cint;
@@ -1751,7 +1755,9 @@ static inline void hjfy_docx_walk_hlist_nodes(
                         next_w = bw;
                         next_h = bh;
                     }
-                    hjfy_docx_walk_hlist_nodes(par_id, inner, nfss_fam, nfss_ser, nfss_shp, in_inline_math, next_w, next_h, depth + 1);
+                    int abs_depth = depth < 0 ? -depth : depth;
+                    int next_depth = (bw == 0 || depth < 0) ? -(abs_depth + 1) : (abs_depth + 1);
+                    hjfy_docx_walk_hlist_nodes(par_id, inner, nfss_fam, nfss_ser, nfss_shp, in_inline_math, next_w, next_h, next_depth);
                 }
             } else if (t == 1) { /* inline vlist_node (e.g. \oalign for \c{C}/\c{c}) */
                 halfword inner = zmem[p + 5].hh.v.RH;

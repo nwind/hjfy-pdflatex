@@ -38,8 +38,11 @@ pub struct DecodedMathChar {
 pub fn decode_math_char(tex_font_name: &str, code: u8, fam: u8) -> DecodedMathChar {
     let lower = tex_font_name.to_ascii_lowercase();
 
-    // 1. Blackboard bold (AMS msbm)
-    if (lower.starts_with("msbm") || lower.contains("bbm") || lower.contains("dsrom"))
+    // 1. Blackboard bold (AMS msbm, bbm, dsrom, mathpazo fplmbb)
+    if (lower.starts_with("msbm")
+        || lower.contains("bbm")
+        || lower.contains("mbb")
+        || lower.contains("dsrom"))
         && let Some(s) = decode_msbm(code)
     {
         return DecodedMathChar {
@@ -131,23 +134,24 @@ pub fn decode_math_char(tex_font_name: &str, code: u8, fam: u8) -> DecodedMathCh
         }
     }
 
-    // 4. Math extension font (OMX: cmex, lmex, txex, ntxex, ntxexx, mathex)
-    if lower.contains("ex")
-        && (lower.contains("cm")
-            || lower.contains("lm")
-            || lower.contains("tx")
-            || lower.contains("math")
-            || fam == 3)
-        && let Some(s) = decode_omx(code)
-    {
+    // 4. Math extension font (OMX: cmex, lmex, txex, pxex, ntxex, mathex, Berry *7v like mathpazo zplmr7v, or fam 3)
+    let is_omx = lower.ends_with("7v")
+        || fam == 3
+        || (lower.contains("ex")
+            && (lower.contains("cm")
+                || lower.contains("lm")
+                || lower.contains("tx")
+                || lower.contains("px")
+                || lower.contains("math")));
+    if is_omx && let Some(s) = decode_omx(code) {
         return DecodedMathChar {
             text: s.to_owned(),
             variant: MathVariant::Plain,
         };
     }
 
-    // 5. Math symbol font (OMS / newtx LMS: cmsy, lmsy, txsy, txsys, ntxsy, cmbsy, zpsy)
-    if (lower.contains("sy") || lower.contains("zpsy") || fam == 2)
+    // 5. Math symbol font (OMS / newtx LMS: cmsy, lmsy, txsy, txsys, ntxsy, cmbsy, zpsy, Berry *7y)
+    if (lower.contains("sy") || lower.contains("zpsy") || lower.ends_with("7y") || fam == 2)
         && let Some((s, var)) = decode_oms(code)
     {
         return DecodedMathChar {
@@ -156,8 +160,8 @@ pub fn decode_math_char(tex_font_name: &str, code: u8, fam: u8) -> DecodedMathCh
         };
     }
 
-    // 6. Math italic font (OML: cmmi, lmmi, txmi, ntxmi, cmmib, zpmi)
-    if lower.contains("mi") || lower.contains("zpmi") || fam == 1 {
+    // 6. Math italic font (OML: cmmi, lmmi, txmi, ntxmi, cmmib, zpmi, Berry *7m)
+    if lower.contains("mi") || lower.contains("zpmi") || lower.ends_with("7m") || fam == 1 {
         let is_bold = lower.contains("mib") || lower.contains("bm");
         if let Some((s, base_var)) = decode_oml(code) {
             let var = if is_bold {
@@ -1326,6 +1330,12 @@ mod tests {
         assert_eq!(alpha.text, "α");
         let sum = decode_math_char("cmex10", 0x50, 3);
         assert_eq!(sum.text, "∑");
+        // Berry-named mathpazo OMX (*7v), OMS (*7y), OML (*7m), and blackboard bold (fplmbb)
+        assert_eq!(decode_math_char("zplmr7v", 0x50, 3).text, "∑");
+        assert_eq!(decode_math_char("zplmr7v", 0x50, 0).text, "∑");
+        assert_eq!(decode_math_char("zplmr7y", 0x00, 0).text, "−");
+        assert_eq!(decode_math_char("zplmr7m", 0x0B, 0).text, "α");
+        assert_eq!(decode_math_char("fplmbb", b'R', 0).variant, MathVariant::DoubleStruck);
         let real = decode_math_char("msbm10", b'R', 4);
         assert_eq!(real.text, "R");
         assert_eq!(real.variant, MathVariant::DoubleStruck);

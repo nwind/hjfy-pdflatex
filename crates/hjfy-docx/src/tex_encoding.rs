@@ -16,7 +16,12 @@ pub fn detect_text_encoding(tex_font_name: &str) -> TexTextEncoding {
     let raw_lower = tex_font_name.to_ascii_lowercase();
     let has_t1_hint = raw_lower.ends_with("#t1");
     let lower = raw_lower.trim_end_matches("#t1");
-    if lower.starts_with("tc") || lower.ends_with("8c") || lower.contains("-ts1") {
+    if lower.starts_with("tc")
+        || lower.ends_with("8c")
+        || lower.ends_with("9c")
+        || lower.contains("-ts1")
+        || lower.contains("ts1-")
+    {
         return TexTextEncoding::Ts1;
     }
     // Explicit OT1 font names (`*7t`, `*-ot1`, `rm-lm*`/`ss-lm*`/`tt-lm*`, `cm*`) stay OT1
@@ -696,5 +701,8 @@ mod tests {
         assert_eq!(decode_text_char(0x03, false, "msam10").as_deref(), Some("□"));
         assert_eq!(decode_text_char(0x42, false, "umvs").as_deref(), Some("✉"));
         assert_eq!(decode_text_char(0x41, false, "umvs"), None);
+        // TS1 oldstyle (`*9c`, e.g. mathpazo/tufte-book `pplr9c`) \copyright 0xA9 -> ©
+        assert_eq!(detect_text_encoding("pplr9c#t1"), TexTextEncoding::Ts1);
+        assert_eq!(decode_text_char(0xA9, false, "pplr9c#t1").as_deref(), Some("©"));
     }
 }
