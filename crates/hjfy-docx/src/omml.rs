@@ -37,6 +37,10 @@ pub fn emit_display_omml_paragraph(
     }
     let effective_nodes: &[MathNode] = unwrapped_nodes.as_deref().unwrap_or(&math.nodes);
     let effective_eqno: Option<&str> = unwrapped_eqno.as_deref().or(math.eqno.as_deref());
+    // Pure long prose inside `\begin{equation}\boxed{\parbox{...}{...}}\end{equation}`:
+    // OMML `<m:oMath>` cannot wrap a single long `<m:t>` inside a table cell (Word clips it
+    // and crushes the right eqno cell). Emit as wrappable Word text inside the centered cell.
+    let pure_long_prose = extract_pure_long_prose_equation(effective_nodes, arena);
 
     if let Some(eqno) = effective_eqno {
         out.push_str("<w:tbl><w:tblPr><w:tblW w:w=\"5000\" w:type=\"pct\"/><w:tblCellMar><w:top w:w=\"0\" w:type=\"dxa\"/><w:left w:w=\"0\" w:type=\"dxa\"/><w:bottom w:w=\"0\" w:type=\"dxa\"/><w:right w:w=\"0\" w:type=\"dxa\"/></w:tblCellMar><w:tblBorders>");
@@ -49,9 +53,15 @@ pub fn emit_display_omml_paragraph(
             out.push_str("<w:tr>");
             out.push_str("<w:tc><w:tcPr><w:tcW w:w=\"4300\" w:type=\"pct\"/><w:vAlign w:val=\"center\"/></w:tcPr>");
             out.push_str("<w:p><w:pPr><w:jc w:val=\"center\"/><w:spacing w:before=\"50\" w:after=\"50\"/></w:pPr>");
-            out.push_str("<m:oMathPara><m:oMath>");
-            emit_nodes(out, effective_nodes, true, arena);
-            out.push_str("</m:oMath></m:oMathPara></w:p></w:tc>");
+            if let Some(ref prose) = pure_long_prose {
+                out.push_str("<w:r><w:rPr><w:i/></w:rPr><w:t xml:space=\"preserve\">");
+                push_xml_escaped(out, prose);
+                out.push_str("</w:t></w:r></w:p></w:tc>");
+            } else {
+                out.push_str("<m:oMathPara><m:oMath>");
+                emit_nodes(out, effective_nodes, true, arena);
+                out.push_str("</m:oMath></m:oMathPara></w:p></w:tc>");
+            }
             out.push_str("<w:tc><w:tcPr><w:tcW w:w=\"700\" w:type=\"pct\"/><w:noWrap/><w:vAlign w:val=\"center\"/></w:tcPr>");
             out.push_str("<w:p><w:pPr><w:jc w:val=\"right\"/><w:spacing w:before=\"50\" w:after=\"50\"/></w:pPr>");
             out.push_str("<w:r><w:t xml:space=\"preserve\">");
@@ -64,9 +74,15 @@ pub fn emit_display_omml_paragraph(
             out.push_str("<w:tc><w:tcPr><w:tcW w:w=\"550\" w:type=\"pct\"/></w:tcPr><w:p/></w:tc>");
             out.push_str("<w:tc><w:tcPr><w:tcW w:w=\"3900\" w:type=\"pct\"/><w:vAlign w:val=\"center\"/></w:tcPr>");
             out.push_str("<w:p><w:pPr><w:jc w:val=\"center\"/><w:spacing w:before=\"70\" w:after=\"70\"/></w:pPr>");
-            out.push_str("<m:oMathPara><m:oMath>");
-            emit_nodes(out, effective_nodes, true, arena);
-            out.push_str("</m:oMath></m:oMathPara></w:p></w:tc>");
+            if let Some(ref prose) = pure_long_prose {
+                out.push_str("<w:r><w:rPr><w:i/></w:rPr><w:t xml:space=\"preserve\">");
+                push_xml_escaped(out, prose);
+                out.push_str("</w:t></w:r></w:p></w:tc>");
+            } else {
+                out.push_str("<m:oMathPara><m:oMath>");
+                emit_nodes(out, effective_nodes, true, arena);
+                out.push_str("</m:oMath></m:oMathPara></w:p></w:tc>");
+            }
             out.push_str("<w:tc><w:tcPr><w:tcW w:w=\"550\" w:type=\"pct\"/><w:noWrap/><w:vAlign w:val=\"center\"/></w:tcPr>");
             out.push_str("<w:p><w:pPr><w:jc w:val=\"right\"/><w:spacing w:before=\"70\" w:after=\"70\"/></w:pPr>");
             out.push_str("<w:r><w:t xml:space=\"preserve\">");
@@ -74,12 +90,65 @@ pub fn emit_display_omml_paragraph(
             out.push_str("</w:t></w:r></w:p></w:tc>");
             out.push_str("</w:tr></w:tbl>");
         }
+    } else if let Some(ref prose) = pure_long_prose {
+        out.push_str("<w:p><w:pPr><w:jc w:val=\"center\"/><w:spacing w:before=\"80\" w:after=\"80\"/></w:pPr><w:r><w:rPr><w:i/></w:rPr><w:t xml:space=\"preserve\">");
+        push_xml_escaped(out, prose);
+        out.push_str("</w:t></w:r></w:p>");
     } else {
         out.push_str("<w:p><w:pPr><w:jc w:val=\"center\"/><w:spacing w:before=\"80\" w:after=\"80\"/></w:pPr>");
         out.push_str("<m:oMathPara><m:oMath>");
         emit_nodes(out, effective_nodes, true, arena);
         out.push_str("</m:oMath></m:oMathPara></w:p>");
     }
+}
+
+fn extract_pure_long_prose_equation(
+    nodes: &[MathNode],
+    arena: Option<&DocumentArena>,
+) -> Option<String> {
+    fn collect(
+        nodes: &[MathNode],
+        arena: Option<&DocumentArena>,
+        buf: &mut String,
+        depth: u8,
+    ) -> bool {
+        if depth > 6 {
+            return false;
+        }
+        for n in nodes {
+            match n {
+                MathNode::Text(t) => {
+                    if !buf.is_empty() && !buf.ends_with(' ') && !t.starts_with(' ') {
+                        buf.push(' ');
+                    }
+                    buf.push_str(t);
+                }
+                MathNode::Group(ch) => {
+                    if !collect(ch, arena, buf, depth + 1) {
+                        return false;
+                    }
+                }
+                MathNode::MathRef(mid) => {
+                    let Some(m) = arena.and_then(|ar| ar.maths.get(mid)) else {
+                        return false;
+                    };
+                    if !collect(&m.nodes, arena, buf, depth + 1) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+    let mut s = String::new();
+    if collect(nodes, arena, &mut s, 0) {
+        let trimmed = s.trim();
+        if trimmed.chars().count() >= 45 && trimmed.contains(' ') {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
 }
 
 fn looks_like_eqno_tag(s: &str) -> bool {

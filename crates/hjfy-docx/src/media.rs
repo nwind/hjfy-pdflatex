@@ -4,9 +4,11 @@
 //! - PDF vector figures (`IMAGE_TYPE_PDF`) are rasterized in pure Rust via `hayro`
 //!   (300 DPI default, zero external binaries) through the `PdfRasterizer` trait.
 
+use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::ir::CapturedImage;
 
@@ -84,6 +86,36 @@ impl PdfRasterizer for HayroRasterizer {
     }
 }
 
+/// Resolves an image path captured from `pdfTeX`, falling back to `kpsewhich`
+/// for TeX Live system graphics (e.g. `twemojis`'s `all-twemojis.pdf`).
+fn resolve_media_path(raw: &str) -> Option<PathBuf> {
+    let direct = Path::new(raw);
+    if direct.is_file() {
+        return Some(direct.to_path_buf());
+    }
+    static KPSE_CACHE: OnceLock<Mutex<HashMap<String, Option<PathBuf>>>> = OnceLock::new();
+    let cache = KPSE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.get(raw)
+    {
+        return hit.clone();
+    }
+    let resolved = Command::new("kpsewhich")
+        .arg(raw)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            let s = String::from_utf8_lossy(&o.stdout).trim().to_owned();
+            let p = PathBuf::from(s);
+            p.is_file().then_some(p)
+        });
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(raw.to_owned(), resolved.clone());
+    }
+    resolved
+}
+
 /// Loads (or rasterizes via `hayro`) an image captured from `pdfTeX` and computes
 /// its display bounding box in OOXML EMUs.
 pub fn prepare_media(
@@ -91,7 +123,8 @@ pub fn prepare_media(
     enable_pdf_raster: bool,
     two_column: bool,
 ) -> Option<PreparedMedia> {
-    let path = Path::new(&img.path);
+    let resolved = resolve_media_path(&img.path)?;
+    let path = resolved.as_path();
     let raw = fs::read(path).ok()?;
 
     let (format, bytes, px_w, px_h) = match detect_format(img.img_type, &raw, path) {

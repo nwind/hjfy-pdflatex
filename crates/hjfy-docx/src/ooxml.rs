@@ -1346,7 +1346,11 @@ fn emit_image_run(
     rels: &mut RelRegistry,
 ) {
     let Some((rid, cx, cy)) = rels.ensure_image(img, enable_pdf_raster, two_column) else {
-        // Graceful fallback placeholder if image cannot be read or rasterized
+        // Silently omit tiny unresolvable inline icons/emojis (<= 24pt) rather than
+        // polluting prose with `[Figure: ...]`; keep fallback placeholder for real figures.
+        if img.width_sp > 0 && img.width_sp <= 24 * 65_536 {
+            return;
+        }
         out.push_str("<w:r><w:rPr><w:i/><w:color w:val=\"666666\"/></w:rPr><w:t xml:space=\"preserve\">[Figure: ");
         push_xml_escaped(out, &img.path);
         out.push_str("]</w:t></w:r>");
