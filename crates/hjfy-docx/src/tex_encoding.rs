@@ -19,18 +19,39 @@ pub fn detect_text_encoding(tex_font_name: &str) -> TexTextEncoding {
     if lower.starts_with("tc") || lower.ends_with("8c") || lower.contains("-ts1") {
         return TexTextEncoding::Ts1;
     }
+    // Explicit OT1 font names (`*7t`, `*-ot1`, `rm-lm*`/`ss-lm*`/`tt-lm*`, `cm*`) stay OT1
+    // even if a surrounding paragraph temporarily has `\f@encoding = T1`.
+    if lower.ends_with("7t")
+        || lower.contains("-ot1")
+        || lower.contains("ot1-")
+        || lower.starts_with("rm-lm")
+        || lower.starts_with("ss-lm")
+        || lower.starts_with("tt-lm")
+        || lower.starts_with("cm")
+    {
+        return TexTextEncoding::Ot1;
+    }
     if has_t1_hint
         || lower.starts_with("ec")
         || lower.ends_with("8t")
         || lower.contains("-t1")
         || lower.contains("t1-")
-        || lower.starts_with("rm-lm")
-        || lower.starts_with("ss-lm")
-        || lower.starts_with("tt-lm")
     {
         return TexTextEncoding::T1;
     }
     TexTextEncoding::Ot1
+}
+
+fn is_icon_font(lower: &str) -> bool {
+    let base = lower.trim_end_matches("#t1");
+    base.starts_with("fa5")
+        || base.contains("fontawesome")
+        || base.starts_with("academicons")
+        || base.starts_with("marvosym")
+        || base.starts_with("bbding")
+        || base.starts_with("twemoji")
+        || base.starts_with("webomints")
+        || base.starts_with("fourier-orns")
 }
 
 fn is_typewriter_font(lower: &str) -> bool {
@@ -55,26 +76,54 @@ pub fn decode_text_char(cp: u32, is_cjk: bool, tex_font_name: &str) -> Option<St
     }
 
     let lower = tex_font_name.to_ascii_lowercase();
+    let base = lower.trim_end_matches("#t1");
     let b = cp as u8;
 
+    // Skip proprietary icon fonts (FontAwesome5, Academicons, bbding, marvosym) so PUA
+    // icon slots don't turn into garbled T1 accented letters (`ĂWebsite ğGitHub`).
+    if is_icon_font(&lower) {
+        return None;
+    }
+
     // Text-mode Zapf Dingbats (`pzdr`, `pzd`, e.g. IEEEtran compsoc diamond ornament `\char70`)
-    if lower.starts_with("pzd") || lower.contains("ding") {
+    if base.starts_with("pzd") || base.contains("ding") {
         return decode_pzd(b).map(str::to_owned);
+    }
+
+    // Text-mode AMS extra symbols (`msam`, e.g. `\qed` square `□` = 0x03, `■` = 0x04, `✓` = 0x58)
+    // and LaTeX symbols (`lasy`, `\Box` = 0x32).
+    if base.starts_with("msam") {
+        let s = match b {
+            0x03 => "□",
+            0x04 => "■",
+            0x06 => "♢",
+            0x07 => "♦",
+            0x58 => "✓",
+            _ => return None,
+        };
+        return Some(s.to_owned());
+    }
+    if base.starts_with("lasy") {
+        return match b {
+            0x32 => Some("□".to_owned()),
+            0x33 => Some("◇".to_owned()),
+            _ => None,
+        };
     }
 
     // Text-mode TeX math symbol fonts (`cmsy`, `txsy`, `pxsy`, `lmsy`, `ntxsy`,
     // e.g. revtex author footnote markers `†` = 0x79, `‡` = 0x7A, `§` = 0x78)
-    if lower.contains("cmsy")
-        || lower.contains("txsy")
-        || lower.contains("pxsy")
-        || lower.contains("lmsy")
-        || lower.contains("ntxsy")
+    if base.contains("cmsy")
+        || base.contains("txsy")
+        || base.contains("pxsy")
+        || base.contains("lmsy")
+        || base.contains("ntxsy")
     {
         return decode_text_oms(b).map(str::to_owned);
     }
 
     let enc = detect_text_encoding(tex_font_name);
-    let is_tt = is_typewriter_font(&lower);
+    let is_tt = is_typewriter_font(base);
 
     match enc {
         TexTextEncoding::Ot1 => decode_ot1(b, is_tt).map(str::to_owned),
@@ -91,7 +140,15 @@ pub fn is_accent_slot(cp: u32, tex_font_name: &str) -> bool {
     }
     let b = cp as u8;
     let lower = tex_font_name.to_ascii_lowercase();
-    let is_tt = is_typewriter_font(&lower);
+    let base = lower.trim_end_matches("#t1");
+    if is_icon_font(&lower)
+        || base.starts_with("msam")
+        || base.starts_with("lasy")
+        || base.starts_with("pzd")
+    {
+        return false;
+    }
+    let is_tt = is_typewriter_font(base);
     match detect_text_encoding(tex_font_name) {
         // In OT1 typewriter fonts (cmtt, pcrr7t, lmtt, zi4), 0x20..=0x7E are literal
         // ASCII glyphs (`^`, `_`, `}`, `~`), never standalone combining accents.
@@ -609,8 +666,18 @@ mod tests {
         assert!(!is_accent_slot(b'~' as u32, "cmtt10"));
         assert!(is_accent_slot(0x5F, "cmr10"));
         assert_eq!(decode_text_char(b'_' as u32, false, "cmtt10").as_deref(), Some("_"));
-        // Custom 8-bit T1 fonts (tagged with `#t1` from fontec >= 0xE0) decode 0x15 as en-dash, not OT1 breve
+        // Custom 8-bit T1 fonts (tagged with `#t1` from fontec >= 0x80) decode 0x15 as en-dash, not OT1 breve
         assert!(!is_accent_slot(0x15, "bytesans#t1"));
         assert_eq!(decode_text_char(0x15, false, "bytesans#t1").as_deref(), Some("–"));
+        // Explicit OT1 fonts (`rm-lmr10`, `ptmr7t`) stay OT1 even with `#t1`
+        assert_eq!(detect_text_encoding("rm-lmr10#t1"), TexTextEncoding::Ot1);
+        assert_eq!(detect_text_encoding("ptmr7t#t1"), TexTextEncoding::Ot1);
+        assert_eq!(compose_tex_accent(0x13, "rm-lmr10", 'e').as_deref(), Some("é"));
+        assert_eq!(decode_text_char(0x7B, false, "ptmr7t").as_deref(), Some("–"));
+        // Icon fonts (`fa5*`) are cleanly dropped instead of garbled as T1 letters
+        assert_eq!(decode_text_char(0x80, false, "fa5free1#t1"), None);
+        assert_eq!(decode_text_char(0xA7, false, "fa5brands0#t1"), None);
+        // Text-mode `msam10` QED square
+        assert_eq!(decode_text_char(0x03, false, "msam10").as_deref(), Some("□"));
     }
 }
