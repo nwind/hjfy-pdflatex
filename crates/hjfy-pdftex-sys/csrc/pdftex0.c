@@ -38970,6 +38970,7 @@ doextension ( void )
 	} 
       } 
       pdflastxform = k ;
+      hjfy_docx_record_xform ( k , p ) ;
     } 
     break ;
   case 13 : 

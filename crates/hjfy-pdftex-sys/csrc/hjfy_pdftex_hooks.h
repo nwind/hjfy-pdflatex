@@ -708,6 +708,58 @@ typedef struct {
 EXTERN HjfyScannedImageEntry hjfy_docx_images[HJFY_MAX_SCANNED_IMAGES];
 EXTERN size_t hjfy_docx_image_count;
 
+typedef struct {
+    integer xform_objnum;
+    integer img_objnum;
+} HjfyXformImageEntry;
+
+EXTERN HjfyXformImageEntry hjfy_docx_xforms[HJFY_MAX_SCANNED_IMAGES];
+EXTERN size_t hjfy_docx_xform_count;
+
+static inline integer hjfy_docx_resolve_xform_image(integer xform_objnum) {
+    for (size_t i = hjfy_docx_xform_count; i > 0; --i) {
+        if (hjfy_docx_xforms[i - 1].xform_objnum == xform_objnum) {
+            return hjfy_docx_xforms[i - 1].img_objnum;
+        }
+    }
+    return 0;
+}
+
+static inline integer hjfy_docx_find_image_in_box(halfword p, int depth) {
+    if (depth > 16) return 0;
+    while (p != -268435455L) {
+        if (p < himemmin) {
+            quarterword t = zmem[p].hh.b0;
+            if (t == 8) {
+                quarterword sub = zmem[p].hh.b1;
+                if (sub == 14) { /* pdf_refximage_node */
+                    return zmem[p + 4].hh.v.LH;
+                } else if (sub == 12) { /* nested pdf_refxform_node */
+                    integer resolved = hjfy_docx_resolve_xform_image(zmem[p + 4].hh.v.LH);
+                    if (resolved != 0) return resolved;
+                }
+            } else if (t == 0 || t == 1) {
+                integer found = hjfy_docx_find_image_in_box(zmem[p + 5].hh.v.RH, depth + 1);
+                if (found != 0) return found;
+            }
+        }
+        p = zmem[p].hh.v.RH;
+    }
+    return 0;
+}
+
+/* Record mapping from \pdfxform objnum -> inner \pdfrefximage objnum (used by graphicx clip/trim/viewport). */
+static inline void hjfy_docx_record_xform(integer xform_objnum, halfword box) {
+    if (!hjfy_docx_enabled() || box == -268435455L || box >= himemmin) return;
+    if (hjfy_docx_xform_count >= HJFY_MAX_SCANNED_IMAGES) return;
+    integer img_objnum = hjfy_docx_find_image_in_box(box, 0);
+    if (img_objnum != 0) {
+        HjfyXformImageEntry *ent = &hjfy_docx_xforms[hjfy_docx_xform_count++];
+        ent->xform_objnum = xform_objnum;
+        ent->img_objnum = img_objnum;
+    }
+}
+
 static inline halfword hjfy_docx_make_anchor_node(uint8_t kind, uint32_t handle_id) {
     halfword p = getnode(HJFY_DOCX_ANCHOR_SIZE);
     zmem[p].hh.b0 = 8; /* whatsit_node */
@@ -1494,7 +1546,8 @@ static inline int hjfy_docx_box_has_layout_anchor(halfword p, int depth) {
                 }
             }
             quarterword t = zmem[p].hh.b0;
-            if (t == 8 && zmem[p].hh.b1 == 14) {
+            if (t == 8 && (zmem[p].hh.b1 == 14
+                || (zmem[p].hh.b1 == 12 && hjfy_docx_resolve_xform_image(zmem[p + 4].hh.v.LH) != 0))) {
                 return 1;
             }
             if ((t == 0 || t == 1) && hjfy_docx_box_has_layout_anchor(zmem[p + 5].hh.v.RH, depth + 1)) {
@@ -1790,21 +1843,25 @@ static inline void hjfy_docx_walk_hlist_nodes(
                 }
             } else if (t == 8) { /* other whatsit_node */
                 quarterword sub = zmem[p].hh.b1;
-                if (sub == 14) { /* pdf_refximage_node */
-                    integer objnum = zmem[p + 4].hh.v.LH;
-                    scaled w = zmem[p + 1].cint;
-                    scaled h = zmem[p + 3].cint + zmem[p + 2].cint;
-                    if (enclosing_w > 0 && enclosing_w < w) {
-                        if (enclosing_h > 0 && enclosing_h < h) {
-                            h = enclosing_h;
-                        } else if (w > 0 && h > 0) {
-                            h = (scaled)(((int64_t)h * (int64_t)enclosing_w) / (int64_t)w);
+                if (sub == 14 || sub == 12) { /* pdf_refximage_node or pdf_refxform_node (clip/trim/viewport) */
+                    integer objnum = (sub == 14)
+                        ? zmem[p + 4].hh.v.LH
+                        : hjfy_docx_resolve_xform_image(zmem[p + 4].hh.v.LH);
+                    if (objnum != 0) {
+                        scaled w = zmem[p + 1].cint;
+                        scaled h = zmem[p + 3].cint + zmem[p + 2].cint;
+                        if (enclosing_w > 0 && enclosing_w < w) {
+                            if (enclosing_h > 0 && enclosing_h < h) {
+                                h = enclosing_h;
+                            } else if (w > 0 && h > 0) {
+                                h = (scaled)(((int64_t)h * (int64_t)enclosing_w) / (int64_t)w);
+                            }
+                            w = enclosing_w;
                         }
-                        w = enclosing_w;
-                    }
-                    uint32_t img_id = hjfy_docx_get_or_register_image(objnum, w, h);
-                    if (img_id != 0) {
-                        hjfy_docx_par_push_image_ref(par_id, img_id);
+                        uint32_t img_id = hjfy_docx_get_or_register_image(objnum, w, h);
+                        if (img_id != 0) {
+                            hjfy_docx_par_push_image_ref(par_id, img_id);
+                        }
                     }
                 } else if (sub == 16) { /* pdf_start_link_node */
                     halfword act = zmem[p + 5].hh.v.RH;
@@ -2097,7 +2154,8 @@ static inline int hjfy_docx_subtree_has_anchor(halfword p, int depth) {
         if (p < himemmin) {
             if (HJFY_NODE_IS_DOCX_ANCHOR(p)) return 1;
             quarterword t = zmem[p].hh.b0;
-            if (t == 8 && zmem[p].hh.b1 == 14) return 1;
+            if (t == 8 && (zmem[p].hh.b1 == 14
+                || (zmem[p].hh.b1 == 12 && hjfy_docx_resolve_xform_image(zmem[p + 4].hh.v.LH) != 0))) return 1;
             if ((t == 0 || t == 1) && hjfy_docx_subtree_has_anchor(zmem[p + 5].hh.v.RH, depth + 1)) {
                 return 1;
             }
@@ -2189,21 +2247,25 @@ static inline void hjfy_docx_walk_shipout_rec(halfword p, scaled enclosing_w, sc
                             hjfy_docx_shipout_push_dest(dname, n);
                         }
                     }
-                } else if (t == 8 && zmem[p].hh.b1 == 14) { /* standalone pdf_refximage_node outside a paragraph */
-                    integer objnum = zmem[p + 4].hh.v.LH;
-                    scaled w = zmem[p + 1].cint;
-                    scaled h = zmem[p + 3].cint + zmem[p + 2].cint;
-                    if (enclosing_w > 0 && enclosing_w < w) {
-                        if (enclosing_h > 0 && enclosing_h < h) {
-                            h = enclosing_h;
-                        } else if (w > 0 && h > 0) {
-                            h = (scaled)(((int64_t)h * (int64_t)enclosing_w) / (int64_t)w);
+                } else if (t == 8 && (zmem[p].hh.b1 == 14 || zmem[p].hh.b1 == 12)) { /* standalone pdf_refximage_node or clipped pdf_refxform_node */
+                    integer objnum = (zmem[p].hh.b1 == 14)
+                        ? zmem[p + 4].hh.v.LH
+                        : hjfy_docx_resolve_xform_image(zmem[p + 4].hh.v.LH);
+                    if (objnum != 0) {
+                        scaled w = zmem[p + 1].cint;
+                        scaled h = zmem[p + 3].cint + zmem[p + 2].cint;
+                        if (enclosing_w > 0 && enclosing_w < w) {
+                            if (enclosing_h > 0 && enclosing_h < h) {
+                                h = enclosing_h;
+                            } else if (w > 0 && h > 0) {
+                                h = (scaled)(((int64_t)h * (int64_t)enclosing_w) / (int64_t)w);
+                            }
+                            w = enclosing_w;
                         }
-                        w = enclosing_w;
-                    }
-                    uint32_t img_id = hjfy_docx_get_or_register_image(objnum, w, h);
-                    if (img_id != 0) {
-                        hjfy_docx_shipout_commit_anchor(HJFY_DOCX_ANCHOR_IMAGE, img_id);
+                        uint32_t img_id = hjfy_docx_get_or_register_image(objnum, w, h);
+                        if (img_id != 0) {
+                            hjfy_docx_shipout_commit_anchor(HJFY_DOCX_ANCHOR_IMAGE, img_id);
+                        }
                     }
                 }
             }

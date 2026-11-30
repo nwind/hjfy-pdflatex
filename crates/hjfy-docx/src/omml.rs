@@ -170,12 +170,13 @@ fn emit_nodes_rec(
     }
     let mut i = 0;
     while i < nodes.len() {
-        // Fuse TeX `\not` (cmsy 0x36 = "̸") + relation symbol into canonical Unicode negated relation.
+        // Fuse TeX `\not` (cmsy 0x36 = "̸") or `\c@ncel` (`/` in `\notin`) + relation symbol
+        // into canonical Unicode negated relation (unwrapping single-symbol Group/MathRef).
         if i + 1 < nodes.len()
-            && let MathNode::Symbol { text: ref neg, .. } = nodes[i]
-            && neg == "\u{0338}"
-            && let MathNode::Symbol { text: ref rel, .. } = nodes[i + 1]
-            && let Some(fused) = fuse_not_relation(rel)
+            && let Some(neg) = single_symbol_text(&nodes[i], arena, 0)
+            && (neg == "\u{0338}" || neg == "/")
+            && let Some(rel) = single_symbol_text(&nodes[i + 1], arena, 0)
+            && let Some(fused) = fuse_not_relation(rel, neg == "\u{0338}")
         {
             emit_math_run(out, fused, MathVariant::Plain);
             i += 2;
@@ -318,7 +319,7 @@ fn single_symbol_text<'a>(
     }
 }
 
-fn fuse_not_relation(rel: &str) -> Option<&'static str> {
+fn fuse_not_relation(rel: &str, allow_pipe: bool) -> Option<&'static str> {
     match rel {
         "=" => Some("≠"),
         "∈" => Some("∉"),
@@ -332,12 +333,27 @@ fn fuse_not_relation(rel: &str) -> Option<&'static str> {
         "≈" => Some("≉"),
         "≃" => Some("≄"),
         "≅" => Some("≇"),
+        "≍" => Some("≭"),
         "<" => Some("≮"),
         ">" => Some("≯"),
-        "≤" => Some("≰"),
-        "≥" => Some("≱"),
-        "∣" | "|" => Some("∤"),
+        "≤" | "⩽" => Some("≰"),
+        "≥" | "⩾" => Some("≱"),
+        "≺" => Some("⊀"),
+        "≻" => Some("⊁"),
+        "≼" => Some("⋠"),
+        "≽" => Some("⋡"),
+        "∣" => Some("∤"),
+        "|" if allow_pipe => Some("∤"),
         "∥" => Some("∦"),
+        "⊢" => Some("⊬"),
+        "⊨" => Some("⊭"),
+        "∃" => Some("∄"),
+        "→" => Some("↛"),
+        "←" => Some("↚"),
+        "↔" => Some("↮"),
+        "⇒" => Some("⇏"),
+        "⇐" => Some("⇍"),
+        "⇔" => Some("⇎"),
         _ => None,
     }
 }
@@ -990,5 +1006,39 @@ mod tests {
         assert!(xml.contains("m:val=\"⏟\""), "{xml}");
         assert!(xml.contains("reach term"), "{xml}");
         assert!(xml.contains("⟶"), "{xml}");
+    }
+
+    #[test]
+    fn fuses_latex_cancel_notin_and_preserves_slash_abs() {
+        let mut slash_b = MathTreeBuilder::new(60, false);
+        slash_b.push_op(MATH_OP_SYMBOL, b'/' as u32, 16 << 8, "cmr10");
+        let mut in_b = MathTreeBuilder::new(61, false);
+        in_b.push_op(MATH_OP_SYMBOL, 0x32, (19 << 8) | 2, "cmsy10"); // ∈
+        let mut arena = DocumentArena::default();
+        arena.maths.insert(60, slash_b.finish());
+        arena.maths.insert(61, in_b.finish());
+
+        // \notin via \ooalign -> [MathRef("/"), MathRef("∈")] -> ∉
+        let mut b = MathTreeBuilder::new(62, false);
+        b.push_op(MATH_OP_SYMBOL, b'x' as u32, (16 << 8) | 1, "cmmi10");
+        b.push_op(MATH_OP_MATH_REF, 60, 0, "");
+        b.push_op(MATH_OP_MATH_REF, 61, 0, "");
+        b.push_op(MATH_OP_SYMBOL, b'Q' as u32, (16 << 8) | 1, "cmmi10");
+        let mut xml = String::new();
+        emit_inline_omml(&mut xml, &b.finish(), Some(&arena));
+        assert!(xml.contains("∉"), "{xml}");
+        assert!(!xml.contains(">/<"), "{xml}");
+
+        // 1/|x| must NOT fuse `/` + `|` into `∤`
+        let mut b2 = MathTreeBuilder::new(63, false);
+        b2.push_op(MATH_OP_SYMBOL, b'1' as u32, 16 << 8, "cmr10");
+        b2.push_op(MATH_OP_SYMBOL, b'/' as u32, 16 << 8, "cmr10");
+        b2.push_op(MATH_OP_SYMBOL, 0x6A, (16 << 8) | 2, "cmsy10"); // |
+        b2.push_op(MATH_OP_SYMBOL, b'x' as u32, (16 << 8) | 1, "cmmi10");
+        b2.push_op(MATH_OP_SYMBOL, 0x6A, (16 << 8) | 2, "cmsy10"); // |
+        let mut xml2 = String::new();
+        emit_inline_omml(&mut xml2, &b2.finish(), Some(&arena));
+        assert!(xml2.contains(">/<"), "{xml2}");
+        assert!(!xml2.contains("∤"), "{xml2}");
     }
 }

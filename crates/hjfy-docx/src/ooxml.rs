@@ -588,10 +588,10 @@ fn block_is_wide_table(block: &CommittedBlock, arena: &DocumentArena) -> bool {
         .map(|r| r.cells.iter().map(|c| c.colspan.max(1) as usize).sum::<usize>())
         .max()
         .unwrap_or(0);
-    if max_cols >= 9 {
+    if max_cols >= 8 {
         return true;
     }
-    if max_cols >= 7 {
+    if max_cols >= 6 {
         let max_row_chars = tbl
             .rows
             .iter()
@@ -601,12 +601,25 @@ fn block_is_wide_table(block: &CommittedBlock, arena: &DocumentArena) -> bool {
                     .map(|c| {
                         c.block_handles
                             .iter()
-                            .filter_map(|&(kind, hid)| {
-                                if kind == ANCHOR_PAR {
-                                    arena.paragraphs.get(&hid).map(|p| p.plain_text().trim().chars().count())
-                                } else {
-                                    None
-                                }
+                            .map(|&(kind, hid)| match kind {
+                                ANCHOR_PAR => arena.paragraphs.get(&hid).map_or(0, |p| {
+                                    p.inlines
+                                        .iter()
+                                        .map(|inl| match inl {
+                                            InlineNode::Text { text, .. } => text.trim().chars().count(),
+                                            InlineNode::Math { math_id, .. } => {
+                                                arena.maths.get(math_id).map_or(0, |m| {
+                                                    estimate_math_nodes_width(&m.nodes, arena, 0)
+                                                })
+                                            }
+                                            _ => 0,
+                                        })
+                                        .sum::<usize>()
+                                }),
+                                ANCHOR_MATH => arena.maths.get(&hid).map_or(0, |m| {
+                                    estimate_math_nodes_width(&m.nodes, arena, 0)
+                                }),
+                                _ => 0,
                             })
                             .sum::<usize>()
                     })
@@ -614,7 +627,7 @@ fn block_is_wide_table(block: &CommittedBlock, arena: &DocumentArena) -> bool {
             })
             .max()
             .unwrap_or(0);
-        return max_row_chars >= 55;
+        return max_row_chars >= 52;
     }
     false
 }

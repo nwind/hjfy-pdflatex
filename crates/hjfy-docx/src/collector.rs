@@ -673,8 +673,8 @@ fn refine_paragraph_post_capture(par: &mut CapturedParagraph) {
         *text = trimmed;
     }
 
-    // Remove redundant LaTeX superscript footnote mark (e.g. Hfootnote_1 link or
-    // bare superscript math) immediately preceding a native Word FootnoteRef.
+    // Remove redundant LaTeX superscript footnote mark (e.g. Hfootnote_1 or REVTeX
+    // `figure.5.footnote.3` link, or bare superscript math) immediately preceding a native Word FootnoteRef.
     let mut cleaned = Vec::with_capacity(par.inlines.len());
     for node in par.inlines.drain(..) {
         if matches!(node, InlineNode::FootnoteRef { .. }) {
@@ -682,7 +682,7 @@ fn refine_paragraph_post_capture(par: &mut CapturedParagraph) {
                 Some(InlineNode::Hyperlink {
                     target: LinkTarget::Internal(anchor),
                     ..
-                }) => anchor.starts_with("Hfootnote"),
+                }) => anchor.to_ascii_lowercase().contains("footnote"),
                 Some(InlineNode::Math { .. }) => true,
                 _ => false,
             };
@@ -1145,4 +1145,36 @@ pub fn finalize_docx() -> Result<(), DocxError> {
         return g.finalize();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dedups_revtex_footnote_hyperlink_before_native_ref() {
+        let mut par = CapturedParagraph::new(
+            1,
+            BlockRole::Paragraph,
+            "document".to_owned(),
+            String::new(),
+            655360,
+            false,
+        );
+        par.inlines.push(InlineNode::Text {
+            text: "skeleton.".to_owned(),
+            style: RunStyle::default(),
+        });
+        par.inlines.push(InlineNode::Hyperlink {
+            target: LinkTarget::Internal("equation.2.footnote.1".to_owned()),
+            children: vec![InlineNode::Text {
+                text: "1".to_owned(),
+                style: RunStyle::default(),
+            }],
+        });
+        par.inlines.push(InlineNode::FootnoteRef { footnote_id: 7 });
+        refine_paragraph_post_capture(&mut par);
+        assert_eq!(par.inlines.len(), 2);
+        assert!(matches!(par.inlines[1], InlineNode::FootnoteRef { footnote_id: 7 }));
+    }
 }
