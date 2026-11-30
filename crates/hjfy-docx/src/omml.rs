@@ -182,13 +182,13 @@ fn emit_nodes_rec(
             continue;
         }
         // Fuse TeX `\mapstochar` (cmsy 0x37 sentinel) + arrow into ↦ / ↤ / ⟼ / ⤇.
-        if let MathNode::Symbol { text: ref ch, .. } = nodes[i]
+        if let Some(ch) = single_symbol_text(&nodes[i], arena, 0)
             && ch == "\u{E037}"
         {
             if i + 2 < nodes.len()
-                && let MathNode::Symbol { text: ref mid, .. } = nodes[i + 1]
-                && matches!(mid.as_str(), "−" | "-")
-                && let MathNode::Symbol { text: ref arr, .. } = nodes[i + 2]
+                && let Some(mid) = single_symbol_text(&nodes[i + 1], arena, 0)
+                && matches!(mid, "−" | "-")
+                && let Some(arr) = single_symbol_text(&nodes[i + 2], arena, 0)
                 && arr == "→"
             {
                 emit_math_run(out, "⟼", MathVariant::Plain);
@@ -196,9 +196,9 @@ fn emit_nodes_rec(
                 continue;
             }
             if i + 1 < nodes.len()
-                && let MathNode::Symbol { text: ref arr, .. } = nodes[i + 1]
+                && let Some(arr) = single_symbol_text(&nodes[i + 1], arena, 0)
             {
-                let fused = match arr.as_str() {
+                let fused = match arr {
                     "→" => Some("↦"),
                     "←" => Some("↤"),
                     "⇒" => Some("⤇"),
@@ -215,18 +215,24 @@ fn emit_nodes_rec(
             i += 1;
             continue;
         }
-        // Fuse TeX `\hookrightarrow` (\lhook + →) and `\hookleftarrow` (← + \rhook).
+        // Fuse TeX `\hookrightarrow` (\lhook + →), `\hookleftarrow` (← + \rhook),
+        // and long arrows (`\longrightarrow` = \relbar + →, `\Longrightarrow` = \Relbar + ⇒,
+        // `\longleftrightarrow` = ← + →, `\Longleftrightarrow` = ⇐ + ⇒).
         if i + 1 < nodes.len()
-            && let MathNode::Symbol { text: ref a, .. } = nodes[i]
-            && let MathNode::Symbol { text: ref b, .. } = nodes[i + 1]
+            && let Some(a) = single_symbol_text(&nodes[i], arena, 0)
+            && let Some(b) = single_symbol_text(&nodes[i + 1], arena, 0)
         {
-            if a == "↩" && b == "→" {
-                emit_math_run(out, "↪", MathVariant::Plain);
-                i += 2;
-                continue;
-            }
-            if a == "←" && b == "↪" {
-                emit_math_run(out, "↩", MathVariant::Plain);
+            let fused = match (a, b) {
+                ("↩", "→") => Some("↪"),
+                ("←", "↪") => Some("↩"),
+                ("−", "→") | ("-", "→") => Some("⟶"),
+                ("=", "⇒") => Some("⟹"),
+                ("←", "→") => Some("⟷"),
+                ("⇐", "⇒") => Some("⟺"),
+                _ => None,
+            };
+            if let Some(sym) = fused {
+                emit_math_run(out, sym, MathVariant::Plain);
                 i += 2;
                 continue;
             }
@@ -246,6 +252,31 @@ fn emit_nodes_rec(
             emit_node(out, &nodes[i], is_display, arena);
         }
         i += 1;
+    }
+}
+
+fn single_symbol_text<'a>(
+    node: &'a MathNode,
+    arena: Option<&'a DocumentArena>,
+    depth: u8,
+) -> Option<&'a str> {
+    if depth > 4 {
+        return None;
+    }
+    match node {
+        MathNode::Symbol { text, .. } => Some(text.as_str()),
+        MathNode::Group(children) if children.len() == 1 => {
+            single_symbol_text(&children[0], arena, depth + 1)
+        }
+        MathNode::MathRef(mid) => {
+            let m = arena?.maths.get(mid)?;
+            if m.nodes.len() == 1 {
+                single_symbol_text(&m.nodes[0], arena, depth + 1)
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 
@@ -363,32 +394,77 @@ fn emit_node(
         MathNode::Group(children) => {
             emit_nodes(out, children, is_display, arena);
         }
-        MathNode::Scripts { base, sub, sup } => match (sub, sup) {
-            (Some(sb), Some(sp)) => {
-                out.push_str("<m:sSubSup><m:e>");
-                emit_node(out, base, is_display, arena);
-                out.push_str("</m:e><m:sub>");
-                emit_nodes(out, sb, false, arena);
-                out.push_str("</m:sub><m:sup>");
-                emit_nodes(out, sp, false, arena);
-                out.push_str("</m:sup></m:sSubSup>");
+        MathNode::Scripts { base, sub, sup } => {
+            if let MathNode::GroupChr { is_over, .. } = base.as_ref() {
+                match (is_over, sub, sup) {
+                    (false, Some(sb), None) => {
+                        out.push_str("<m:limLow><m:e>");
+                        emit_node(out, base, is_display, arena);
+                        out.push_str("</m:e><m:lim>");
+                        emit_nodes(out, sb, false, arena);
+                        out.push_str("</m:lim></m:limLow>");
+                    }
+                    (true, None, Some(sp)) => {
+                        out.push_str("<m:limUpp><m:e>");
+                        emit_node(out, base, is_display, arena);
+                        out.push_str("</m:e><m:lim>");
+                        emit_nodes(out, sp, false, arena);
+                        out.push_str("</m:lim></m:limUpp>");
+                    }
+                    (_, Some(sb), Some(sp)) => {
+                        out.push_str("<m:limUpp><m:e><m:limLow><m:e>");
+                        emit_node(out, base, is_display, arena);
+                        out.push_str("</m:e><m:lim>");
+                        emit_nodes(out, sb, false, arena);
+                        out.push_str("</m:lim></m:limLow></m:e><m:lim>");
+                        emit_nodes(out, sp, false, arena);
+                        out.push_str("</m:lim></m:limUpp>");
+                    }
+                    (_, Some(sb), None) => {
+                        out.push_str("<m:limLow><m:e>");
+                        emit_node(out, base, is_display, arena);
+                        out.push_str("</m:e><m:lim>");
+                        emit_nodes(out, sb, false, arena);
+                        out.push_str("</m:lim></m:limLow>");
+                    }
+                    (_, None, Some(sp)) => {
+                        out.push_str("<m:limUpp><m:e>");
+                        emit_node(out, base, is_display, arena);
+                        out.push_str("</m:e><m:lim>");
+                        emit_nodes(out, sp, false, arena);
+                        out.push_str("</m:lim></m:limUpp>");
+                    }
+                    (_, None, None) => emit_node(out, base, is_display, arena),
+                }
+            } else {
+                match (sub, sup) {
+                    (Some(sb), Some(sp)) => {
+                        out.push_str("<m:sSubSup><m:e>");
+                        emit_node(out, base, is_display, arena);
+                        out.push_str("</m:e><m:sub>");
+                        emit_nodes(out, sb, false, arena);
+                        out.push_str("</m:sub><m:sup>");
+                        emit_nodes(out, sp, false, arena);
+                        out.push_str("</m:sup></m:sSubSup>");
+                    }
+                    (Some(sb), None) => {
+                        out.push_str("<m:sSub><m:e>");
+                        emit_node(out, base, is_display, arena);
+                        out.push_str("</m:e><m:sub>");
+                        emit_nodes(out, sb, false, arena);
+                        out.push_str("</m:sub></m:sSub>");
+                    }
+                    (None, Some(sp)) => {
+                        out.push_str("<m:sSup><m:e>");
+                        emit_node(out, base, is_display, arena);
+                        out.push_str("</m:e><m:sup>");
+                        emit_nodes(out, sp, false, arena);
+                        out.push_str("</m:sup></m:sSup>");
+                    }
+                    (None, None) => emit_node(out, base, is_display, arena),
+                }
             }
-            (Some(sb), None) => {
-                out.push_str("<m:sSub><m:e>");
-                emit_node(out, base, is_display, arena);
-                out.push_str("</m:e><m:sub>");
-                emit_nodes(out, sb, false, arena);
-                out.push_str("</m:sub></m:sSub>");
-            }
-            (None, Some(sp)) => {
-                out.push_str("<m:sSup><m:e>");
-                emit_node(out, base, is_display, arena);
-                out.push_str("</m:e><m:sup>");
-                emit_nodes(out, sp, false, arena);
-                out.push_str("</m:sup></m:sSup>");
-            }
-            (None, None) => emit_node(out, base, is_display, arena),
-        },
+        }
         MathNode::Fraction {
             num,
             den,
@@ -439,6 +515,17 @@ fn emit_node(
             out.push_str("\"/></m:barPr><m:e>");
             emit_nodes(out, base, false, arena);
             out.push_str("</m:e></m:bar>");
+        }
+        MathNode::GroupChr { base, is_over } => {
+            out.push_str("<m:groupChr><m:groupChrPr><m:chr m:val=\"");
+            out.push_str(if *is_over { "⏞" } else { "⏟" });
+            out.push_str("\"/><m:pos m:val=\"");
+            out.push_str(if *is_over { "top" } else { "bot" });
+            out.push_str("\"/><m:vertJc m:val=\"");
+            out.push_str(if *is_over { "bot" } else { "top" });
+            out.push_str("\"/></m:groupChrPr><m:e>");
+            emit_nodes(out, base, is_display, arena);
+            out.push_str("</m:e></m:groupChr>");
         }
         MathNode::Delimiter { left, right, body } => {
             emit_delim_open(out, left.as_deref(), right.as_deref());
@@ -845,5 +932,25 @@ mod tests {
         assert!(dxml.contains("<m:eqArr>"), "{dxml}");
         assert!(dxml.contains("↦"), "{dxml}");
         assert!(dxml.contains("(3)"), "{dxml}");
+    }
+
+    #[test]
+    fn emits_underbrace_groupchr_and_long_arrows() {
+        let mut b = MathTreeBuilder::new(50, true);
+        b.push_op(MATH_OP_GROUPCHR_START, 0, 0, "");
+        b.push_op(MATH_OP_SYMBOL, b'a' as u32, (16 << 8) | 1, "cmmi10");
+        b.push_op(MATH_OP_GROUPCHR_END, 0, 0, "");
+        b.push_op(MATH_OP_SUB_START, 0, 0, "");
+        b.push_op(MATH_OP_TEXT, 0, 0, "reach term");
+        b.push_op(MATH_OP_SUB_END, 0, 0, "");
+        b.push_op(MATH_OP_SYMBOL, 0x00, (19 << 8) | 2, "cmsy10"); // −
+        b.push_op(MATH_OP_SYMBOL, 0x21, (19 << 8) | 2, "cmsy10"); // →
+        let m = b.finish();
+        let mut xml = String::new();
+        emit_inline_omml(&mut xml, &m, None);
+        assert!(xml.contains("<m:limLow><m:e><m:groupChr>"), "{xml}");
+        assert!(xml.contains("m:val=\"⏟\""), "{xml}");
+        assert!(xml.contains("reach term"), "{xml}");
+        assert!(xml.contains("⟶"), "{xml}");
     }
 }

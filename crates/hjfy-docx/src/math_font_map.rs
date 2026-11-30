@@ -1009,6 +1009,9 @@ fn decode_omx(c: u8) -> Option<&'static str> {
         0x57 | 0x5F | 0xD4 => "⋁",
         0x60 | 0x61 | 0xDD => "∐",
         0x70..=0x74 => "√",
+        // Horizontal brace-assembly pieces (\braceld, \bracerd, \bracelu, \braceru)
+        // used by \upbracefill / \downbracefill; structure is handled via OMML <m:groupChr>.
+        0x7A..=0x7D => "",
         _ => return None,
     };
     Some(s)

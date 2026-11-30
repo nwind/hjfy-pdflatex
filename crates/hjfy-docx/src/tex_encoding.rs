@@ -79,7 +79,21 @@ pub fn decode_text_char(cp: u32, is_cjk: bool, tex_font_name: &str) -> Option<St
     let base = lower.trim_end_matches("#t1");
     let b = cp as u8;
 
-    // Skip proprietary icon fonts (FontAwesome5, Academicons, bbding, marvosym) so PUA
+    // Text-mode Marvosym (`umvs` / `marvosym`, e.g. `\Letter` = 0x42 'B' -> ✉)
+    if base.starts_with("umvs") || base.starts_with("marvosym") {
+        let s = match b {
+            0x42 => "✉", // \Letter
+            0x43 => "☎", // \Telefon
+            0x44 => "✆", // \Mobilefone
+            0x34 => "✓", // \Checkedbox / \Checkmark
+            0x36 => "✗", // \Crossedbox
+            0x2A => "★",
+            _ => return None,
+        };
+        return Some(s.to_owned());
+    }
+
+    // Skip proprietary icon fonts (FontAwesome5, Academicons, bbding) so PUA
     // icon slots don't turn into garbled T1 accented letters (`ĂWebsite ğGitHub`).
     if is_icon_font(&lower) {
         return None;
@@ -142,6 +156,7 @@ pub fn is_accent_slot(cp: u32, tex_font_name: &str) -> bool {
     let lower = tex_font_name.to_ascii_lowercase();
     let base = lower.trim_end_matches("#t1");
     if is_icon_font(&lower)
+        || base.starts_with("umvs")
         || base.starts_with("msam")
         || base.starts_with("lasy")
         || base.starts_with("pzd")
@@ -677,7 +692,9 @@ mod tests {
         // Icon fonts (`fa5*`) are cleanly dropped instead of garbled as T1 letters
         assert_eq!(decode_text_char(0x80, false, "fa5free1#t1"), None);
         assert_eq!(decode_text_char(0xA7, false, "fa5brands0#t1"), None);
-        // Text-mode `msam10` QED square
+        // Text-mode `msam10` QED square and `umvs` (marvosym) \Letter
         assert_eq!(decode_text_char(0x03, false, "msam10").as_deref(), Some("□"));
+        assert_eq!(decode_text_char(0x42, false, "umvs").as_deref(), Some("✉"));
+        assert_eq!(decode_text_char(0x41, false, "umvs"), None);
     }
 }

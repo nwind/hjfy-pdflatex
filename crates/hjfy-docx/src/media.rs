@@ -18,6 +18,7 @@ pub const IMAGE_TYPE_JPG: u8 = 3;
 /// 1 TeX pt = 65536 sp; 1 pt = 12700 EMU.
 const MAX_WIDTH_EMU_SINGLE_COL: i64 = 5_852_160; // 6.4 in full-page width
 const MAX_WIDTH_EMU_TWO_COL: i64 = 2_880_000; // ~3.15 in column width in 2-col layout
+const MAX_HEIGHT_EMU: i64 = 8_229_600; // 9.0 in max vertical height on A4/Letter page
 const DEFAULT_WIDTH_EMU: i64 = 4_572_000; // 5.0 in fallback
 
 /// Returns true if a TeX image's requested width exceeds a single column of a
@@ -184,9 +185,27 @@ fn compute_emu_extent(
         cy = (cx * (px_h.max(1) as i64)) / (px_w.max(1) as i64);
     }
 
+    // Repair aspect-ratio distortion when TeX's \Gscale@box / \rlap wrapper reports a
+    // scaled width alongside an unscaled natural PDF height (e.g. 219pt x 555pt for a
+    // 1600x1120 landscape figure). If (cx/cy) deviates >15% from actual pixel ratio,
+    // recompute height from cx and true pixel dimensions.
+    if px_w > 0 && px_h > 0 && cx > 0 && cy > 0 {
+        let expected_cy = (cx * (px_h as i64)) / (px_w as i64);
+        if expected_cy > 0
+            && (cy.saturating_mul(100) > expected_cy.saturating_mul(115)
+                || cy.saturating_mul(115) < expected_cy.saturating_mul(100))
+        {
+            cy = expected_cy;
+        }
+    }
+
     if cx > max_width_emu {
         cy = (cy * max_width_emu) / cx;
         cx = max_width_emu;
+    }
+    if cy > MAX_HEIGHT_EMU {
+        cx = (cx * MAX_HEIGHT_EMU) / cy;
+        cy = MAX_HEIGHT_EMU;
     }
     (cx.max(91_440), cy.max(91_440))
 }
@@ -243,4 +262,24 @@ fn parse_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         i += seg_len;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repairs_distorted_tex_aspect_ratio_from_pixel_dims() {
+        // Simulates w10_01 Fig 1: width_sp=219pt, height_sp=555pt, actual PNG 1600x1120
+        let (cx, cy) = compute_emu_extent(
+            219 * 65_536,
+            555 * 65_536,
+            1600,
+            1120,
+            MAX_WIDTH_EMU_TWO_COL,
+        );
+        assert_eq!(cx, 219 * 12_700);
+        let expected_cy = (cx * 1120) / 1600;
+        assert!((cy - expected_cy).abs() <= 2, "cx={cx} cy={cy} expected={expected_cy}");
+    }
 }

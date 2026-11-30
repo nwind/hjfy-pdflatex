@@ -36,6 +36,8 @@ pub const MATH_OP_MATRIX_END: u8 = 29;
 pub const MATH_OP_EQNO: u8 = 30; // str=equation number text e.g. "(1)"
 pub const MATH_OP_TABLE_REF: u8 = 31; // a=tbl_id (captured \halign inside math: aligned/split/matrix/cases)
 pub const MATH_OP_MATH_REF: u8 = 32; // a=math_id (nested inline math inside sub_box: fleqn equation, \boxed, \colorbox)
+pub const MATH_OP_GROUPCHR_START: u8 = 33; // a=0 underbrace (⏟), a=1 overbrace (⏞)
+pub const MATH_OP_GROUPCHR_END: u8 = 34;
 
 /// High-level semantic Math AST ready for OMML emission.
 #[derive(Debug, Clone, PartialEq)]
@@ -69,6 +71,11 @@ pub enum MathNode {
         base: Vec<MathNode>,
     },
     Bar {
+        base: Vec<MathNode>,
+        is_over: bool,
+    },
+    /// Grouping brace (`\underbrace` / `\overbrace`) mapped to OMML `<m:groupChr>`.
+    GroupChr {
         base: Vec<MathNode>,
         is_over: bool,
     },
@@ -121,6 +128,10 @@ enum BuilderFrame {
         base: Vec<MathNode>,
     },
     Bar {
+        is_over: bool,
+        base: Vec<MathNode>,
+    },
+    GroupChr {
         is_over: bool,
         base: Vec<MathNode>,
     },
@@ -341,6 +352,17 @@ impl MathTreeBuilder {
                     self.push_node(MathNode::Bar { base, is_over });
                 }
             }
+            MATH_OP_GROUPCHR_START => {
+                self.stack.push(BuilderFrame::GroupChr {
+                    is_over: a != 0,
+                    base: Vec::new(),
+                });
+            }
+            MATH_OP_GROUPCHR_END => {
+                if let Some(BuilderFrame::GroupChr { is_over, base }) = self.stack.pop() {
+                    self.push_node(MathNode::GroupChr { base, is_over });
+                }
+            }
             MATH_OP_LEFT_DELIM => {
                 let left = decode_delimiter(s, (a & 0xFF) as u8, (b & 0xFF) as u8);
                 self.stack.push(BuilderFrame::Delim {
@@ -433,6 +455,7 @@ impl MathTreeBuilder {
             | BuilderFrame::Radical(v)
             | BuilderFrame::Accent { base: v, .. }
             | BuilderFrame::Bar { base: v, .. }
+            | BuilderFrame::GroupChr { base: v, .. }
             | BuilderFrame::Delim { body: v, .. }
             | BuilderFrame::MatrixCell(v) => Some(v),
             BuilderFrame::Matrix { .. } | BuilderFrame::MatrixRow { .. } => None,

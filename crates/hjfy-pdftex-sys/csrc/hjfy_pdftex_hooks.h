@@ -972,6 +972,47 @@ static inline uint32_t hjfy_docx_decode_omx_delim(const char *tfn, uint32_t ch) 
     }
 }
 
+static inline int hjfy_docx_is_omx_font(const char *tfn) {
+    if (!tfn || tfn[0] == '\0') return 0;
+    return strstr(tfn, "cmex") != NULL
+        || strstr(tfn, "lmex") != NULL
+        || strstr(tfn, "txex") != NULL
+        || strstr(tfn, "pxex") != NULL
+        || strstr(tfn, "ntxex") != NULL
+        || strstr(tfn, "mathex") != NULL
+        || strstr(tfn, "mathx") != NULL
+        || strstr(tfn, "fourier-mex") != NULL
+        || strstr(tfn, "MnSymbolE") != NULL
+        || strstr(tfn, "mnsymbole") != NULL;
+}
+
+/* Detect TeX `\upbracefill` (1 -> \underbrace, starts with 0x7C '|') or
+ * `\downbracefill` (2 -> \overbrace, starts with 0x7A 'z') inside an OMX hlist/vbox. */
+static inline int hjfy_docx_box_bracefill_kind(halfword p, int depth) {
+    if (depth > 16) return 0;
+    while (p != -268435455L) {
+        if (p >= himemmin) {
+            internalfontnumber f = (internalfontnumber)zmem[p].hh.b0;
+            uint32_t ch = (uint32_t)zmem[p].hh.b1;
+            if (ch >= 0x7A && ch <= 0x7D) {
+                char tfn[64];
+                hjfy_read_tex_font_name(f, tfn, sizeof(tfn));
+                if (hjfy_docx_is_omx_font(tfn)) {
+                    return (ch == 0x7A) ? 2 : 1;
+                }
+            }
+        } else {
+            quarterword t = zmem[p].hh.b0;
+            if (t == 0 || t == 1 || t == 13) {
+                int k = hjfy_docx_box_bracefill_kind(zmem[p + 5].hh.v.RH, depth + 1);
+                if (k != 0) return k;
+            }
+        }
+        p = zmem[p].hh.v.RH;
+    }
+    return 0;
+}
+
 static inline void hjfy_docx_extract_box_text_rec(halfword p, char *buf, size_t *pos, size_t cap, int depth) {
     if (depth > 12) return;
     while (p != -268435455L && *pos + 4 < cap) {
@@ -980,10 +1021,7 @@ static inline void hjfy_docx_extract_box_text_rec(halfword p, char *buf, size_t 
             uint32_t ch = (uint32_t)zmem[p].hh.b1;
             char tfn[64];
             hjfy_read_tex_font_name(f, tfn, sizeof(tfn));
-            if (strstr(tfn, "cmex") != NULL || strstr(tfn, "lmex") != NULL
-                || strstr(tfn, "txex") != NULL || strstr(tfn, "pxex") != NULL
-                || strstr(tfn, "mathx") != NULL
-                || strstr(tfn, "MnSymbolE") != NULL || strstr(tfn, "mnsymbole") != NULL) {
+            if (hjfy_docx_is_omx_font(tfn)) {
                 uint32_t d = hjfy_docx_decode_omx_delim(tfn, ch);
                 if (d != 0) {
                     hjfy_docx_append_utf8_buf(d, buf, pos, cap);
@@ -1020,6 +1058,16 @@ static inline void hjfy_docx_extract_box_text_rec(halfword p, char *buf, size_t 
                 else if (ch == 0x69) sym = 0x27E9; /* ⟩ */
                 else if (ch == 0x6A) sym = '|';
                 else if (ch == 0x6B) sym = 0x2016; /* ‖ */
+                if (sym != 0) {
+                    hjfy_docx_append_utf8_buf(sym, buf, pos, cap);
+                }
+            } else if (strstr(tfn, "umvs") != NULL || strstr(tfn, "marvosym") != NULL) {
+                uint32_t sym = 0;
+                if (ch == 0x42) sym = 0x2709;      /* ✉ \Letter */
+                else if (ch == 0x43) sym = 0x260E; /* ☎ \Telefon */
+                else if (ch == 0x44) sym = 0x2706; /* ✆ \Mobilefone */
+                else if (ch == 0x34) sym = 0x2713; /* ✓ */
+                else if (ch == 0x36) sym = 0x2717; /* ✗ */
                 if (sym != 0) {
                     hjfy_docx_append_utf8_buf(sym, buf, pos, cap);
                 }
@@ -1171,8 +1219,11 @@ static inline void hjfy_docx_walk_math_subbox(
     while (p != -268435455L) {
         if (p >= himemmin) {
             if (in_math == 0) {
+                internalfontnumber f = (internalfontnumber)zmem[p].hh.b0;
                 uint32_t ch = (uint32_t)zmem[p].hh.b1;
-                if (ch >= 0x20 && ch <= 0x7E) {
+                char tfn[64];
+                hjfy_read_tex_font_name(f, tfn, sizeof(tfn));
+                if (!hjfy_docx_is_omx_font(tfn) && ch >= 0x20 && ch <= 0x7E) {
                     hjfy_docx_append_utf8_buf(ch, txt, &pos, sizeof(txt));
                 }
             }
@@ -1248,18 +1299,26 @@ static inline void hjfy_docx_walk_math_field(uint32_t math_id, halfword field_ad
     } else if (mtype == 2) { /* sub_box */
         halfword box = zmem[field_addr].hh.v.LH;
         if (box != -268435455L && box < himemmin) {
-            uint32_t nested_tbl = hjfy_docx_find_table_anchor(zmem[box + 5].hh.v.RH, 0);
+            halfword inner = zmem[box + 5].hh.v.RH;
+            uint32_t nested_tbl = hjfy_docx_find_table_anchor(inner, 0);
             if (nested_tbl != 0) {
                 hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_TABLE_REF, nested_tbl, 0, NULL, 0);
-            } else if (hjfy_docx_find_math_anchor(zmem[box + 5].hh.v.RH, 0) != 0) {
+            } else if (hjfy_docx_find_math_anchor(inner, 0) != 0) {
+                int brace_kind = hjfy_docx_box_bracefill_kind(inner, 0);
+                if (brace_kind != 0) {
+                    hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_GROUPCHR_START, (brace_kind == 2) ? 1u : 0u, 0, NULL, 0);
+                }
                 int emitted_math = 0;
-                int is_top_display = (style == 0 && depth <= 2) ? 1 : 0;
-                hjfy_docx_walk_math_subbox(math_id, zmem[box + 5].hh.v.RH, is_top_display, &emitted_math, 0);
+                int is_top_display = (brace_kind == 0 && style == 0 && depth <= 2) ? 1 : 0;
+                hjfy_docx_walk_math_subbox(math_id, inner, is_top_display, &emitted_math, 0);
+                if (brace_kind != 0) {
+                    hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_GROUPCHR_END, 0, 0, NULL, 0);
+                }
             } else {
                 char txt[512];
                 txt[0] = '\0';
                 size_t pos = 0;
-                hjfy_docx_extract_box_text_rec(zmem[box + 5].hh.v.RH, txt, &pos, sizeof(txt), 0);
+                hjfy_docx_extract_box_text_rec(inner, txt, &pos, sizeof(txt), 0);
                 if (pos > 0) {
                     hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_TEXT, 0, 0, txt, pos);
                 }
@@ -1717,8 +1776,12 @@ static inline void hjfy_docx_walk_hlist_nodes(
                     scaled w = zmem[p + 1].cint;
                     scaled h = zmem[p + 3].cint + zmem[p + 2].cint;
                     if (enclosing_w > 0 && enclosing_w < w) {
+                        if (enclosing_h > 0 && enclosing_h < h) {
+                            h = enclosing_h;
+                        } else if (w > 0 && h > 0) {
+                            h = (scaled)(((int64_t)h * (int64_t)enclosing_w) / (int64_t)w);
+                        }
                         w = enclosing_w;
-                        if (enclosing_h > 0) h = enclosing_h;
                     }
                     uint32_t img_id = hjfy_docx_get_or_register_image(objnum, w, h);
                     if (img_id != 0) {
@@ -1923,6 +1986,15 @@ static inline uint32_t hjfy_docx_capture_halign(void) {
     }
     if (row_count == 0) return 0;
 
+    /* Skip TeX's internal 2-row 1-col `\ialign` used by `\underbrace` / `\overbrace`
+     * (one math row + one OMX `\upbracefill`/`\downbracefill` row) so the outer math
+     * expression stays intact and `hjfy_docx_walk_math_field` emits native OMML `groupChr`. */
+    if (!has_rules && row_count == 2 && max_cells <= 1) {
+        if (hjfy_docx_box_bracefill_kind(zmem[curlist.headfield].hh.v.RH, 0) != 0) {
+            return 0;
+        }
+    }
+
     if (!is_math_align && !has_rules && max_cells <= 1 && row_count <= 2) {
         /* Count total text chars in this tiny 1-col alignment to distinguish inline
          * \oalign/\ooalign accent stacks (\c{C}, \c{c}, \d{a}: <= 3 chars) from real
@@ -2103,8 +2175,12 @@ static inline void hjfy_docx_walk_shipout_rec(halfword p, scaled enclosing_w, sc
                     scaled w = zmem[p + 1].cint;
                     scaled h = zmem[p + 3].cint + zmem[p + 2].cint;
                     if (enclosing_w > 0 && enclosing_w < w) {
+                        if (enclosing_h > 0 && enclosing_h < h) {
+                            h = enclosing_h;
+                        } else if (w > 0 && h > 0) {
+                            h = (scaled)(((int64_t)h * (int64_t)enclosing_w) / (int64_t)w);
+                        }
                         w = enclosing_w;
-                        if (enclosing_h > 0) h = enclosing_h;
                     }
                     uint32_t img_id = hjfy_docx_get_or_register_image(objnum, w, h);
                     if (img_id != 0) {

@@ -449,11 +449,127 @@ fn compute_full_width_flags(blocks: &[&CommittedBlock], arena: &DocumentArena) -
                 k += 2;
                 continue;
             }
+        } else if block_is_wide_display_math(blocks[k], arena) {
+            full[k] = true;
         }
         k += 1;
     }
 
     full
+}
+
+fn estimate_math_nodes_width(nodes: &[crate::math_noad::MathNode], arena: &DocumentArena, depth: u8) -> usize {
+    if depth > 6 {
+        return 0;
+    }
+    let mut w = 0usize;
+    for node in nodes {
+        match node {
+            crate::math_noad::MathNode::Symbol { text, .. } => w += text.chars().count().max(1),
+            crate::math_noad::MathNode::Text(t) => w += t.chars().count(),
+            crate::math_noad::MathNode::Group(ch)
+            | crate::math_noad::MathNode::Bar { base: ch, .. }
+            | crate::math_noad::MathNode::GroupChr { base: ch, .. }
+            | crate::math_noad::MathNode::Accent { base: ch, .. } => {
+                w += estimate_math_nodes_width(ch, arena, depth + 1);
+            }
+            crate::math_noad::MathNode::Delimiter { body, .. } => {
+                w += 2 + estimate_math_nodes_width(body, arena, depth + 1);
+            }
+            crate::math_noad::MathNode::Scripts { base, sub, sup } => {
+                w += estimate_math_nodes_width(std::slice::from_ref(base.as_ref()), arena, depth + 1);
+                let sw = sub.as_deref().map_or(0, |s| estimate_math_nodes_width(s, arena, depth + 1));
+                let pw = sup.as_deref().map_or(0, |s| estimate_math_nodes_width(s, arena, depth + 1));
+                w += sw.max(pw);
+            }
+            crate::math_noad::MathNode::Fraction { num, den, .. } => {
+                let nw = estimate_math_nodes_width(num, arena, depth + 1);
+                let dw = estimate_math_nodes_width(den, arena, depth + 1);
+                w += nw.max(dw) + 1;
+            }
+            crate::math_noad::MathNode::Radical { radicand, .. } => {
+                w += 2 + estimate_math_nodes_width(radicand, arena, depth + 1);
+            }
+            crate::math_noad::MathNode::Matrix { rows } => {
+                w += rows
+                    .iter()
+                    .map(|r| {
+                        r.iter()
+                            .map(|c| estimate_math_nodes_width(c, arena, depth + 1) + 2)
+                            .sum::<usize>()
+                    })
+                    .max()
+                    .unwrap_or(0);
+            }
+            crate::math_noad::MathNode::MathRef(mid) => {
+                if let Some(m) = arena.maths.get(mid) {
+                    w += estimate_math_nodes_width(&m.nodes, arena, depth + 1);
+                }
+            }
+            crate::math_noad::MathNode::TableRef(tid) => {
+                w += estimate_math_table_max_row_width(*tid, arena, depth + 1);
+            }
+        }
+    }
+    w
+}
+
+fn estimate_math_table_max_row_width(tid: HandleId, arena: &DocumentArena, depth: u8) -> usize {
+    if depth > 6 {
+        return 0;
+    }
+    let Some(tbl) = arena.tables.get(&tid) else {
+        return 0;
+    };
+    tbl.rows
+        .iter()
+        .map(|row| {
+            row.cells
+                .iter()
+                .map(|cell| {
+                    cell.block_handles
+                        .iter()
+                        .map(|&(k, hid)| match k {
+                            ANCHOR_MATH => arena
+                                .maths
+                                .get(&hid)
+                                .map_or(0, |m| estimate_math_nodes_width(&m.nodes, arena, depth + 1)),
+                            ANCHOR_TABLE_START if hid != tid => {
+                                estimate_math_table_max_row_width(hid, arena, depth + 1)
+                            }
+                            ANCHOR_PAR => arena.paragraphs.get(&hid).map_or(0, |p| {
+                                p.inlines
+                                    .iter()
+                                    .map(|inl| match inl {
+                                        InlineNode::Math { math_id, .. } => arena.maths.get(math_id).map_or(0, |m| {
+                                            estimate_math_nodes_width(&m.nodes, arena, depth + 1)
+                                        }),
+                                        InlineNode::Text { text, .. } => text.trim().chars().count(),
+                                        _ => 0,
+                                    })
+                                    .sum()
+                            }),
+                            _ => 0,
+                        })
+                        .sum::<usize>()
+                })
+                .sum::<usize>()
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+fn block_is_wide_display_math(block: &CommittedBlock, arena: &DocumentArena) -> bool {
+    match block {
+        CommittedBlock::DisplayMath { math_id, .. } => arena
+            .maths
+            .get(math_id)
+            .is_some_and(|m| estimate_math_nodes_width(&m.nodes, arena, 0) >= 58),
+        CommittedBlock::Table(tid) => arena.tables.get(tid).is_some_and(|tbl| {
+            tbl.is_math_align && estimate_math_table_max_row_width(*tid, arena, 0) >= 58
+        }),
+        _ => false,
+    }
 }
 
 fn block_is_wide_table(block: &CommittedBlock, arena: &DocumentArena) -> bool {
