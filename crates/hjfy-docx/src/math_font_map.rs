@@ -826,6 +826,7 @@ fn decode_oms(c: u8) -> Option<(&'static str, MathVariant)> {
         0x34 => "△",
         0x35 => "▽",
         0x36 => "̸",
+        0x37 => "\u{E037}", // \mapstochar sentinel (fused with →/← into ↦/↤/⟼ in omml.rs)
         0x38 => "∀",
         0x39 => "∃",
         0x3A => "¬",

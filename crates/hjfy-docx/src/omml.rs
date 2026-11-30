@@ -2,7 +2,7 @@
 //! (OMML) XML (`<m:oMath>`, `<m:oMathPara>`, `<m:f>`, `<m:rad>`, `<m:nary>`,
 //! `<m:sSub>`, `<m:sSup>`, `<m:sSubSup>`, `<m:acc>`, `<m:bar>`, `<m:d>`, `<m:m>`).
 
-use crate::ir::{ANCHOR_MATH, ANCHOR_PAR, InlineNode};
+use crate::ir::{ANCHOR_MATH, ANCHOR_PAR, ANCHOR_TABLE_START, InlineNode};
 use crate::math_font_map::MathVariant;
 use crate::math_noad::{CapturedMath, MathNode};
 use crate::ooxml::DocumentArena;
@@ -22,7 +22,23 @@ pub fn emit_display_omml_paragraph(
     two_column: bool,
     arena: Option<&DocumentArena>,
 ) {
-    if let Some(ref eqno) = math.eqno {
+    // Unwrap outer amsmath `\begin{equation}\begin{split}...\end{split}\end{equation}` wrapper
+    // table: a 1-row table whose cells contain a nested inner alignment table + an equation tag "(3)".
+    let mut unwrapped_nodes: Option<Vec<MathNode>> = None;
+    let mut unwrapped_eqno: Option<String> = None;
+    if math.eqno.is_none()
+        && math.nodes.len() == 1
+        && let MathNode::TableRef(outer_tbl_id) = math.nodes[0]
+        && let Some(ar) = arena
+        && let Some((inner_tbl_id, eqno)) = unwrap_outer_eq_table(outer_tbl_id, ar)
+    {
+        unwrapped_nodes = Some(vec![MathNode::TableRef(inner_tbl_id)]);
+        unwrapped_eqno = Some(eqno);
+    }
+    let effective_nodes: &[MathNode] = unwrapped_nodes.as_deref().unwrap_or(&math.nodes);
+    let effective_eqno: Option<&str> = unwrapped_eqno.as_deref().or(math.eqno.as_deref());
+
+    if let Some(eqno) = effective_eqno {
         out.push_str("<w:tbl><w:tblPr><w:tblW w:w=\"5000\" w:type=\"pct\"/><w:tblCellMar><w:top w:w=\"0\" w:type=\"dxa\"/><w:left w:w=\"0\" w:type=\"dxa\"/><w:bottom w:w=\"0\" w:type=\"dxa\"/><w:right w:w=\"0\" w:type=\"dxa\"/></w:tblCellMar><w:tblBorders>");
         out.push_str("<w:top w:val=\"none\"/><w:left w:val=\"none\"/><w:bottom w:val=\"none\"/>");
         out.push_str("<w:right w:val=\"none\"/><w:insideH w:val=\"none\"/><w:insideV w:val=\"none\"/>");
@@ -34,7 +50,7 @@ pub fn emit_display_omml_paragraph(
             out.push_str("<w:tc><w:tcPr><w:tcW w:w=\"4400\" w:type=\"pct\"/><w:vAlign w:val=\"center\"/></w:tcPr>");
             out.push_str("<w:p><w:pPr><w:jc w:val=\"center\"/><w:spacing w:before=\"50\" w:after=\"50\"/></w:pPr>");
             out.push_str("<m:oMathPara><m:oMath>");
-            emit_nodes(out, &math.nodes, true, arena);
+            emit_nodes(out, effective_nodes, true, arena);
             out.push_str("</m:oMath></m:oMathPara></w:p></w:tc>");
             out.push_str("<w:tc><w:tcPr><w:tcW w:w=\"600\" w:type=\"pct\"/><w:vAlign w:val=\"center\"/></w:tcPr>");
             out.push_str("<w:p><w:pPr><w:jc w:val=\"right\"/><w:spacing w:before=\"50\" w:after=\"50\"/></w:pPr>");
@@ -49,7 +65,7 @@ pub fn emit_display_omml_paragraph(
             out.push_str("<w:tc><w:tcPr><w:tcW w:w=\"3900\" w:type=\"pct\"/><w:vAlign w:val=\"center\"/></w:tcPr>");
             out.push_str("<w:p><w:pPr><w:jc w:val=\"center\"/><w:spacing w:before=\"70\" w:after=\"70\"/></w:pPr>");
             out.push_str("<m:oMathPara><m:oMath>");
-            emit_nodes(out, &math.nodes, true, arena);
+            emit_nodes(out, effective_nodes, true, arena);
             out.push_str("</m:oMath></m:oMathPara></w:p></w:tc>");
             out.push_str("<w:tc><w:tcPr><w:tcW w:w=\"550\" w:type=\"pct\"/><w:vAlign w:val=\"center\"/></w:tcPr>");
             out.push_str("<w:p><w:pPr><w:jc w:val=\"right\"/><w:spacing w:before=\"70\" w:after=\"70\"/></w:pPr>");
@@ -61,9 +77,54 @@ pub fn emit_display_omml_paragraph(
     } else {
         out.push_str("<w:p><w:pPr><w:jc w:val=\"center\"/><w:spacing w:before=\"80\" w:after=\"80\"/></w:pPr>");
         out.push_str("<m:oMathPara><m:oMath>");
-        emit_nodes(out, &math.nodes, true, arena);
+        emit_nodes(out, effective_nodes, true, arena);
         out.push_str("</m:oMath></m:oMathPara></w:p>");
     }
+}
+
+fn looks_like_eqno_tag(s: &str) -> bool {
+    let t = s.trim();
+    if t.len() < 3 || t.len() > 24 {
+        return false;
+    }
+    let wrapped = (t.starts_with('(') && t.ends_with(')'))
+        || (t.starts_with('[') && t.ends_with(']'));
+    wrapped && t.bytes().any(|b| b.is_ascii_digit())
+}
+
+fn unwrap_outer_eq_table(tbl_id: u32, arena: &DocumentArena) -> Option<(u32, String)> {
+    let tbl = arena.tables.get(&tbl_id)?;
+    if tbl.rows.len() != 1 {
+        return None;
+    }
+    let mut inner_tbl_id: Option<u32> = None;
+    let mut eqno_text: Option<String> = None;
+    for cell in &tbl.rows[0].cells {
+        for &(kind, hid) in &cell.block_handles {
+            if kind == ANCHOR_TABLE_START && hid != tbl_id {
+                if inner_tbl_id.is_some() {
+                    return None;
+                }
+                inner_tbl_id = Some(hid);
+            } else if kind == ANCHOR_PAR
+                && let Some(par) = arena.paragraphs.get(&hid)
+            {
+                let txt = par.plain_text();
+                let trimmed = txt.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if looks_like_eqno_tag(trimmed) && eqno_text.is_none() {
+                    eqno_text = Some(trimmed.to_owned());
+                } else {
+                    return None;
+                }
+            } else if kind == ANCHOR_MATH {
+                return None;
+            }
+        }
+    }
+    Some((inner_tbl_id?, eqno_text?))
 }
 
 /// Emits an OMML equation array (`<m:eqArr>`) for multi-row `amsmath` `align` / `gather`
@@ -109,8 +170,7 @@ fn emit_nodes_rec(
     }
     let mut i = 0;
     while i < nodes.len() {
-        // Fuse TeX `\not` (cmsy 0x36 = "̸" or "/") + relation symbol into canonical Unicode
-        // negated relation (≠, ∉, ⊄, ⊈, ≢, ≁, ≉, ≮, ≯, ≰, ≱).
+        // Fuse TeX `\not` (cmsy 0x36 = "̸") + relation symbol into canonical Unicode negated relation.
         if i + 1 < nodes.len()
             && let MathNode::Symbol { text: ref neg, .. } = nodes[i]
             && neg == "\u{0338}"
@@ -120,6 +180,56 @@ fn emit_nodes_rec(
             emit_math_run(out, fused, MathVariant::Plain);
             i += 2;
             continue;
+        }
+        // Fuse TeX `\mapstochar` (cmsy 0x37 sentinel) + arrow into ↦ / ↤ / ⟼ / ⤇.
+        if let MathNode::Symbol { text: ref ch, .. } = nodes[i]
+            && ch == "\u{E037}"
+        {
+            if i + 2 < nodes.len()
+                && let MathNode::Symbol { text: ref mid, .. } = nodes[i + 1]
+                && matches!(mid.as_str(), "−" | "-")
+                && let MathNode::Symbol { text: ref arr, .. } = nodes[i + 2]
+                && arr == "→"
+            {
+                emit_math_run(out, "⟼", MathVariant::Plain);
+                i += 3;
+                continue;
+            }
+            if i + 1 < nodes.len()
+                && let MathNode::Symbol { text: ref arr, .. } = nodes[i + 1]
+            {
+                let fused = match arr.as_str() {
+                    "→" => Some("↦"),
+                    "←" => Some("↤"),
+                    "⇒" => Some("⤇"),
+                    "⇐" => Some("⤆"),
+                    _ => None,
+                };
+                if let Some(sym) = fused {
+                    emit_math_run(out, sym, MathVariant::Plain);
+                    i += 2;
+                    continue;
+                }
+            }
+            emit_math_run(out, "↦", MathVariant::Plain);
+            i += 1;
+            continue;
+        }
+        // Fuse TeX `\hookrightarrow` (\lhook + →) and `\hookleftarrow` (← + \rhook).
+        if i + 1 < nodes.len()
+            && let MathNode::Symbol { text: ref a, .. } = nodes[i]
+            && let MathNode::Symbol { text: ref b, .. } = nodes[i + 1]
+        {
+            if a == "↩" && b == "→" {
+                emit_math_run(out, "↪", MathVariant::Plain);
+                i += 2;
+                continue;
+            }
+            if a == "←" && b == "↪" {
+                emit_math_run(out, "↩", MathVariant::Plain);
+                i += 2;
+                continue;
+            }
         }
         // Check for n-ary operator with optional scripts followed by integrand/summand
         if let Some(consumed) = try_emit_nary(out, &nodes[i..], is_display, arena) {
@@ -363,30 +473,39 @@ fn emit_node(
     }
 }
 
+fn is_eqarr_env(env_name: &str) -> bool {
+    matches!(
+        env_name.to_ascii_lowercase().as_str(),
+        "aligned"
+            | "alignedat"
+            | "split"
+            | "gathered"
+            | "align"
+            | "align*"
+            | "gather"
+            | "gather*"
+            | "eqnarray"
+            | "eqnarray*"
+            | "equation"
+            | "equation*"
+    )
+}
+
 fn emit_table_ref_omml(out: &mut String, tbl_id: u32, arena: &DocumentArena) {
+    emit_table_ref_omml_rec(out, tbl_id, arena, 0);
+}
+
+fn emit_table_ref_omml_rec(out: &mut String, tbl_id: u32, arena: &DocumentArena, depth: u8) {
+    if depth > 8 {
+        return;
+    }
     let Some(tbl) = arena.tables.get(&tbl_id) else {
         return;
     };
-    let env_low = tbl.env_name.to_ascii_lowercase();
-    let is_eqarr = matches!(
-        env_low.as_str(),
-        "aligned" | "alignedat" | "split" | "gathered" | "align" | "align*" | "gather" | "gather*" | "eqnarray" | "eqnarray*" | "equation" | "equation*"
-    );
 
-    if is_eqarr {
+    if is_eqarr_env(&tbl.env_name) {
         out.push_str("<m:eqArr>");
-        for row in &tbl.rows {
-            let mut has_content = false;
-            let mut row_xml = String::new();
-            for cell in &row.cells {
-                emit_math_cell_inlines(&mut row_xml, &cell.block_handles, arena, &mut has_content);
-            }
-            if has_content {
-                out.push_str("<m:e>");
-                out.push_str(&row_xml);
-                out.push_str("</m:e>");
-            }
-        }
+        emit_eqarr_table_rows(out, tbl_id, arena, depth);
         out.push_str("</m:eqArr>");
     } else {
         out.push_str("<m:m>");
@@ -395,7 +514,7 @@ fn emit_table_ref_omml(out: &mut String, tbl_id: u32, arena: &DocumentArena) {
             for cell in &row.cells {
                 out.push_str("<m:e>");
                 let mut has_content = false;
-                emit_math_cell_inlines(out, &cell.block_handles, arena, &mut has_content);
+                emit_math_cell_inlines(out, &cell.block_handles, arena, &mut has_content, depth);
                 out.push_str("</m:e>");
             }
             out.push_str("</m:mr>");
@@ -404,11 +523,69 @@ fn emit_table_ref_omml(out: &mut String, tbl_id: u32, arena: &DocumentArena) {
     }
 }
 
+fn emit_eqarr_table_rows(out: &mut String, tbl_id: u32, arena: &DocumentArena, depth: u8) {
+    if depth > 8 {
+        return;
+    }
+    let Some(tbl) = arena.tables.get(&tbl_id) else {
+        return;
+    };
+    for row in &tbl.rows {
+        // Check if this row simply wraps a nested eqArr table (e.g. `split` inside `equation`/`align`)
+        let mut flattened_sub_eqarr = false;
+        if row.cells.iter().any(|c| {
+            c.block_handles.iter().any(|&(k, hid)| {
+                k == ANCHOR_TABLE_START
+                    && hid != tbl_id
+                    && arena
+                        .tables
+                        .get(&hid)
+                        .is_some_and(|st| is_eqarr_env(&st.env_name))
+            })
+        }) {
+            for cell in &row.cells {
+                for &(k, hid) in &cell.block_handles {
+                    if k == ANCHOR_TABLE_START
+                        && hid != tbl_id
+                        && arena
+                            .tables
+                            .get(&hid)
+                            .is_some_and(|st| is_eqarr_env(&st.env_name))
+                    {
+                        emit_eqarr_table_rows(out, hid, arena, depth + 1);
+                        flattened_sub_eqarr = true;
+                    }
+                }
+            }
+        }
+        if flattened_sub_eqarr {
+            continue;
+        }
+        let mut has_content = false;
+        let mut row_xml = String::new();
+        for cell in &row.cells {
+            emit_math_cell_inlines(
+                &mut row_xml,
+                &cell.block_handles,
+                arena,
+                &mut has_content,
+                depth,
+            );
+        }
+        if has_content {
+            out.push_str("<m:e>");
+            out.push_str(&row_xml);
+            out.push_str("</m:e>");
+        }
+    }
+}
+
 fn emit_math_cell_inlines(
     out: &mut String,
     handles: &[(u8, u32)],
     arena: &DocumentArena,
     has_content: &mut bool,
+    depth: u8,
 ) {
     for &(kind, hid) in handles {
         if kind == ANCHOR_MATH
@@ -417,6 +594,11 @@ fn emit_math_cell_inlines(
         {
             *has_content = true;
             emit_nodes(out, &m.nodes, true, Some(arena));
+        } else if kind == ANCHOR_TABLE_START && depth < 8 {
+            if arena.tables.contains_key(&hid) {
+                *has_content = true;
+                emit_table_ref_omml_rec(out, hid, arena, depth + 1);
+            }
         } else if kind == ANCHOR_PAR
             && let Some(par) = arena.paragraphs.get(&hid)
         {
@@ -581,5 +763,87 @@ mod tests {
         assert!(xml.contains("<m:acc>"), "{xml}");
         assert!(xml.contains("(8)"), "{xml}");
         assert!(xml.contains("<w:tbl>"), "{xml}");
+    }
+
+    #[test]
+    fn fuses_mapsto_and_unwraps_nested_split_equation() {
+        let mut b = MathTreeBuilder::new(20, false);
+        b.push_op(MATH_OP_SYMBOL, b'V' as u32, (16 << 8) | 1, "cmmi10");
+        b.push_op(MATH_OP_SYMBOL, 0x37, (19 << 8) | 2, "cmsy10");
+        b.push_op(MATH_OP_SYMBOL, 0x21, (19 << 8) | 2, "cmsy10");
+        b.push_op(MATH_OP_SYMBOL, b'W' as u32, (16 << 8) | 1, "cmmi10");
+        let m = b.finish();
+        let mut xml = String::new();
+        emit_inline_omml(&mut xml, &m, None);
+        assert!(xml.contains("↦"), "{xml}");
+        assert!(!xml.contains("7"), "{xml}");
+
+        // Nested split inside equation with (3) eqno
+        let mut arena = DocumentArena::default();
+        arena.maths.insert(20, m);
+        arena.tables.insert(
+            30,
+            crate::ir::CapturedTable {
+                id: 30,
+                env_name: "split".to_owned(),
+                is_math_align: true,
+                rows: vec![crate::ir::CapturedTableRow {
+                    cells: vec![crate::ir::CapturedTableCell {
+                        colspan: 1,
+                        align: crate::ir::CellAlign::Left,
+                        block_handles: vec![(ANCHOR_MATH, 20)],
+                    }],
+                    top_rule_sp: 0,
+                    bottom_rule_sp: 0,
+                }],
+                pending_top_rule_sp: 0,
+            },
+        );
+        let mut eqno_par = crate::ir::CapturedParagraph::new(
+            40,
+            crate::ir::BlockRole::Paragraph,
+            "equation".to_owned(),
+            String::new(),
+            655360,
+            true,
+        );
+        eqno_par.inlines.push(InlineNode::Text {
+            text: "(3)".to_owned(),
+            style: crate::ir::RunStyle::default(),
+        });
+        arena.paragraphs.insert(40, eqno_par);
+        arena.tables.insert(
+            31,
+            crate::ir::CapturedTable {
+                id: 31,
+                env_name: "equation".to_owned(),
+                is_math_align: true,
+                rows: vec![crate::ir::CapturedTableRow {
+                    cells: vec![
+                        crate::ir::CapturedTableCell {
+                            colspan: 1,
+                            align: crate::ir::CellAlign::Center,
+                            block_handles: vec![(ANCHOR_TABLE_START, 30)],
+                        },
+                        crate::ir::CapturedTableCell {
+                            colspan: 1,
+                            align: crate::ir::CellAlign::Right,
+                            block_handles: vec![(ANCHOR_PAR, 40)],
+                        },
+                    ],
+                    top_rule_sp: 0,
+                    bottom_rule_sp: 0,
+                }],
+                pending_top_rule_sp: 0,
+            },
+        );
+        let mut outer_b = MathTreeBuilder::new(21, true);
+        outer_b.push_op(MATH_OP_TABLE_REF, 31, 0, "");
+        let outer = outer_b.finish();
+        let mut dxml = String::new();
+        emit_display_omml_paragraph(&mut dxml, &outer, true, Some(&arena));
+        assert!(dxml.contains("<m:eqArr>"), "{dxml}");
+        assert!(dxml.contains("↦"), "{dxml}");
+        assert!(dxml.contains("(3)"), "{dxml}");
     }
 }

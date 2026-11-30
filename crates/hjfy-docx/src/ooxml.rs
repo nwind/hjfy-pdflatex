@@ -1056,8 +1056,42 @@ fn emit_table_or_math_align(
     }
     out.push_str("</w:tblGrid>");
 
-    let row_count = tbl.rows.len();
-    for (r_idx, row) in tbl.rows.iter().enumerate() {
+    // Filter out empty dummy alignment rows produced by `\cmidrule` / `\cline` while
+    // promoting their horizontal rule divider onto the adjacent visible row's border.
+    let mut visible_rows: Vec<(&crate::ir::CapturedTableRow, i32, i32)> =
+        Vec::with_capacity(tbl.rows.len());
+    let mut pending_top_rule: i32 = 0;
+    for row in &tbl.rows {
+        let row_has_content = row.cells.iter().any(|c| {
+            c.block_handles.iter().any(|&(kind, hid)| match kind {
+                ANCHOR_PAR => arena
+                    .paragraphs
+                    .get(&hid)
+                    .is_some_and(|p| !p.is_effectively_empty()),
+                ANCHOR_MATH => arena.maths.get(&hid).is_some_and(|m| !m.nodes.is_empty()),
+                ANCHOR_IMAGE | ANCHOR_TABLE_START => true,
+                _ => false,
+            })
+        });
+        if row_has_content {
+            visible_rows.push((
+                row,
+                row.top_rule_sp.max(pending_top_rule),
+                row.bottom_rule_sp,
+            ));
+            pending_top_rule = 0;
+        } else {
+            let rule_sp = row.top_rule_sp.max(row.bottom_rule_sp).max(26214);
+            if let Some(last) = visible_rows.last_mut() {
+                last.2 = last.2.max(rule_sp);
+            } else {
+                pending_top_rule = pending_top_rule.max(rule_sp);
+            }
+        }
+    }
+
+    let row_count = visible_rows.len();
+    for (r_idx, &(row, eff_top_rule, eff_bot_rule)) in visible_rows.iter().enumerate() {
         out.push_str("<w:tr>");
         if r_idx == 0 {
             out.push_str("<w:trPr><w:tblHeader/></w:trPr>");
@@ -1072,18 +1106,18 @@ fn emit_table_or_math_align(
                 out.push_str(&span.to_string());
                 out.push_str("\"/>");
             }
-            let has_top = row.top_rule_sp > 0 && r_idx > 0;
-            let has_bot = row.bottom_rule_sp > 0 && r_idx + 1 < row_count;
+            let has_top = eff_top_rule > 0 && r_idx > 0;
+            let has_bot = eff_bot_rule > 0 && r_idx + 1 < row_count;
             if has_top || has_bot {
                 out.push_str("<w:tcBorders>");
                 if has_top {
-                    let sz = rule_sp_to_eighth_pt(row.top_rule_sp);
+                    let sz = rule_sp_to_eighth_pt(eff_top_rule);
                     out.push_str("<w:top w:val=\"single\" w:sz=\"");
                     out.push_str(&sz.to_string());
                     out.push_str("\" w:space=\"0\" w:color=\"000000\"/>");
                 }
                 if has_bot {
-                    let sz = rule_sp_to_eighth_pt(row.bottom_rule_sp);
+                    let sz = rule_sp_to_eighth_pt(eff_bot_rule);
                     out.push_str("<w:bottom w:val=\"single\" w:sz=\"");
                     out.push_str(&sz.to_string());
                     out.push_str("\" w:space=\"0\" w:color=\"000000\"/>");
