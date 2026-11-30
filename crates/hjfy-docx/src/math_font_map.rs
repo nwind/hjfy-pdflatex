@@ -134,6 +134,38 @@ pub fn decode_math_char(tex_font_name: &str, code: u8, fam: u8) -> DecodedMathCh
         }
     }
 
+    // 3e. STIX math fonts (`stix-mathrm`, `stix-mathit`, `stix-mathscr`, `stix-mathfrak`,
+    //     `stix-mathbb`, `stix-mathcal`, `stix-mathex`, `stix-mathsf`, `stix-mathtt`):
+    //     STIX uses custom LS1/LS2 encodings that differ completely from OT1/OML/OMS/OMX.
+    if (lower.starts_with("stix-") || lower.starts_with("stix2-"))
+        && let Some(decoded) = decode_stix(&lower, code)
+    {
+        return decoded;
+    }
+
+    // 3f. newtxmath AMSm (`ntxsym`, `ntxbsym`, `txsym`): 0x00..=0x7F is msbm, 0x80..=0xFF is msam + 0x80
+    //     (e.g. `\checkmark` = 0xD8 = 0x58 + 0x80). Must run BEFORE OMS (`lower.contains("sy")`)!
+    if lower.contains("ntxsym") || lower.contains("ntxbsym") || lower.contains("txsym") {
+        if code >= 0x80 {
+            if let Some(s) = decode_msam(code - 0x80) {
+                return DecodedMathChar {
+                    text: s.to_owned(),
+                    variant: MathVariant::Plain,
+                };
+            }
+        } else if let Some(s) = decode_msbm(code) {
+            let var = if code.is_ascii_uppercase() {
+                MathVariant::DoubleStruck
+            } else {
+                MathVariant::Plain
+            };
+            return DecodedMathChar {
+                text: s.to_owned(),
+                variant: var,
+            };
+        }
+    }
+
     // 4. Math extension font (OMX: cmex, lmex, txex, pxex, ntxex, mathex, Berry *7v like mathpazo zplmr7v, or fam 3)
     let is_omx = lower.ends_with("7v")
         || fam == 3
@@ -1320,6 +1352,360 @@ fn ascii_digit(c: u8) -> &'static str {
     }
 }
 
+fn decode_stix(lower: &str, c: u8) -> Option<DecodedMathChar> {
+    let is_bold = lower.contains("bold");
+    if lower.contains("mathrm") {
+        let var = if is_bold {
+            MathVariant::Bold
+        } else {
+            MathVariant::Plain
+        };
+        if c.is_ascii_alphanumeric() {
+            return Some(DecodedMathChar {
+                text: char::from(c).to_string(),
+                variant: var,
+            });
+        }
+        let s = match c {
+            0x00 => "Γ",
+            0x01 => "Δ",
+            0x02 => "Θ",
+            0x03 => "Λ",
+            0x04 => "Ξ",
+            0x05 => "Π",
+            0x06 => "Σ",
+            0x07 => "Υ",
+            0x08 => "Φ",
+            0x09 => "Ψ",
+            0x0A => "Ω",
+            0x28 => "∇",
+            0x2A => "−",
+            0x2B => "+",
+            0x2C => "±",
+            0x2D => "∓",
+            0x3A => ":",
+            0x3B => ";",
+            0x3C => "∗",
+            0x3D => "=",
+            0x3E => "$",
+            0x3F => "?",
+            0x40 => "!",
+            0x5E => "{",
+            0x60 => "}",
+            0x7D => "#",
+            0x99 => "&",
+            0x9A => "@",
+            0x9B => "¬",
+            0x9C => "·",
+            0x9D => "×",
+            0x9E => "⪯",
+            0x9F => "÷",
+            0xA3 => "†",
+            0xA4 => "‡",
+            0xA8 => "′",
+            0xAB => "‵",
+            0xC5 => "∀",
+            0xC6 => "∁",
+            0xC7 => "∃",
+            0xC8 => "∄",
+            0xC9 => "∅",
+            0xCB => "∈",
+            0xCC => "∉",
+            0xCE => "∋",
+            0xD3 => "⪰",
+            0xD7 => "∝",
+            0xD8 => "∞",
+            0xDA => "∠",
+            0xDD => "∣",
+            0xDF => "∥",
+            0xE1 => "∧",
+            0xE2 => "∨",
+            0xE3 => "∩",
+            0xE4 => "∪",
+            0xE5 => "∴",
+            0xE6 => "∵",
+            0xE7 => "∅",
+            0xED => "∼",
+            0xF1 => "≀",
+            0xF4 => "≃",
+            0xF6 => "≅",
+            0xF9 => "≈",
+            0xFE => "≍",
+            _ => return None,
+        };
+        return Some(DecodedMathChar {
+            text: s.to_owned(),
+            variant: var,
+        });
+    }
+    if lower.contains("mathit") {
+        let var = if is_bold {
+            MathVariant::BoldItalic
+        } else {
+            MathVariant::Default
+        };
+        if c.is_ascii_alphabetic() {
+            return Some(DecodedMathChar {
+                text: char::from(c).to_string(),
+                variant: var,
+            });
+        }
+        let s = match c {
+            0x0B => "α",
+            0x0C => "β",
+            0x0D => "γ",
+            0x0E => "δ",
+            0x0F => "ϵ",
+            0x10 => "ζ",
+            0x11 => "η",
+            0x12 => "θ",
+            0x13 => "ι",
+            0x14 => "κ",
+            0x15 => "λ",
+            0x16 => "μ",
+            0x17 => "ν",
+            0x18 => "ξ",
+            0x19 => "π",
+            0x1A => "ρ",
+            0x1B => "σ",
+            0x1C => "τ",
+            0x1D => "υ",
+            0x1E => "ϕ",
+            0x1F => "χ",
+            0x20 => "ψ",
+            0x21 => "ω",
+            0x22 => "ε",
+            0x23 => "ϑ",
+            0x24 => "ϖ",
+            0x25 => "ϱ",
+            0x26 => "ς",
+            0x27 => "φ",
+            0x29 => "∂",
+            0x2A => "ℵ",
+            0x2E => "▷",
+            0x2F => "◁",
+            0x3A => ".",
+            0x3B => ",",
+            0x3C => "<",
+            0x3E => ">",
+            0x3F => "⋆",
+            0x5B => "♭",
+            0x5C => "♮",
+            0x5D => "♯",
+            0x5E => "⌣",
+            0x5F => "⌢",
+            0x60 => "ℏ",
+            0x7B => "ı",
+            0x7C => "ȷ",
+            0x7E => "≪",
+            0xB8 => "≫",
+            0xBF => "≲",
+            0xC0 => "≳",
+            0xC7 => "≺",
+            0xC8 => "≻",
+            0xCF => "⊂",
+            0xD0 => "⊃",
+            0xD3 => "⊆",
+            0xD4 => "⊇",
+            0xDB => "⊎",
+            0xDC => "⊏",
+            0xDD => "⊐",
+            0xDE => "⊑",
+            0xDF => "⊒",
+            0xE0 => "⊓",
+            0xE1 => "⊔",
+            0xE2 => "⊕",
+            0xE3 => "⊖",
+            0xE4 => "⊗",
+            0xE5 => "⊘",
+            0xE6 => "⊙",
+            0xEF => "⊢",
+            0xF0 => "⊣",
+            0xF1 => "⊤",
+            0xF2 => "⊥",
+            0xF4 => "⊨",
+            _ => return None,
+        };
+        let sym_var = if (0x0B..=0x29).contains(&c) {
+            var
+        } else {
+            MathVariant::Plain
+        };
+        return Some(DecodedMathChar {
+            text: s.to_owned(),
+            variant: sym_var,
+        });
+    }
+    if lower.contains("mathscr") {
+        if c.is_ascii_uppercase() {
+            return Some(DecodedMathChar {
+                text: char::from(c).to_string(),
+                variant: MathVariant::Script,
+            });
+        }
+        let s = match c {
+            0x0C => "·",
+            0x0E => "⋈",
+            0x37 => "⋱",
+            0x6C => "ℓ",
+            0x7D => "℘",
+            _ => return None,
+        };
+        return Some(DecodedMathChar {
+            text: s.to_owned(),
+            variant: MathVariant::Plain,
+        });
+    }
+    if lower.contains("mathfrak") {
+        if c.is_ascii_alphabetic() {
+            return Some(DecodedMathChar {
+                text: char::from(c).to_string(),
+                variant: MathVariant::Fraktur,
+            });
+        }
+        let s = match c {
+            0x04 => "⊥",
+            0xE4 => "∖",
+            _ => return None,
+        };
+        return Some(DecodedMathChar {
+            text: s.to_owned(),
+            variant: MathVariant::Plain,
+        });
+    }
+    if lower.contains("mathbb") {
+        if c.is_ascii_alphanumeric() {
+            return Some(DecodedMathChar {
+                text: char::from(c).to_string(),
+                variant: MathVariant::DoubleStruck,
+            });
+        }
+        let s = match c {
+            0xCD => "⩽",
+            0xCE => "⩾",
+            _ => return None,
+        };
+        return Some(DecodedMathChar {
+            text: s.to_owned(),
+            variant: MathVariant::Plain,
+        });
+    }
+    if lower.contains("mathcal") {
+        if c.is_ascii_uppercase() {
+            return Some(DecodedMathChar {
+                text: char::from(c).to_string(),
+                variant: MathVariant::Script,
+            });
+        }
+        let s = match c {
+            0x00 => "∫",
+            0x01 => "∬",
+            0x02 => "∭",
+            0x03 => "∮",
+            0x66 => "≤",
+            0x67 => "≥",
+            0x81 => "≐",
+            0x91 => "≠",
+            0x92 => "≡",
+            _ => return None,
+        };
+        return Some(DecodedMathChar {
+            text: s.to_owned(),
+            variant: MathVariant::Plain,
+        });
+    }
+    if lower.contains("mathex") {
+        let s = match c {
+            0x08 | 0xE2 => "⌊",
+            0x09 | 0xE3 => "⌋",
+            0x0A | 0xE4 => "⌈",
+            0x0B | 0xE5 => "⌉",
+            0x0C => "{",
+            0x0D => "}",
+            0x10 | 0xEA => "⟨",
+            0x11 | 0xEB => "⟩",
+            0xB1 => "∏",
+            0xB2 => "∐",
+            0xB3 => "∑",
+            0xB4 => "⋀",
+            0xB5 => "⋁",
+            0xB6 => "⋂",
+            0xB7 => "⋃",
+            0xBA => "⨀",
+            0xBB => "⨁",
+            0xBC => "⨂",
+            0xBE => "⨄",
+            0xC0 => "⨆",
+            0xF0 | 0xF3 => "|",
+            0xF1 | 0xF4 => "‖",
+            _ => return decode_omx(c).map(|s| DecodedMathChar {
+                text: s.to_owned(),
+                variant: MathVariant::Plain,
+            }),
+        };
+        return Some(DecodedMathChar {
+            text: s.to_owned(),
+            variant: MathVariant::Plain,
+        });
+    }
+    if lower.contains("mathsf") {
+        if c.is_ascii_alphanumeric() {
+            return Some(DecodedMathChar {
+                text: char::from(c).to_string(),
+                variant: MathVariant::SansSerif,
+            });
+        }
+        let s = match c {
+            0x2A => "↩",
+            0x2B => "↪",
+            0x2C => "−",
+            0x2D => "=",
+            0x3B => "\u{E037}",
+            0x7D => "←",
+            0x99 => "→",
+            0x9B => "↔",
+            0x9D => "↖",
+            0x9E => "↗",
+            0x9F => "↘",
+            0xA0 => "↙",
+            0xAD => "↦",
+            0xD7 => "⇐",
+            0xD9 => "⇒",
+            0xDB => "⇔",
+            _ => return None,
+        };
+        return Some(DecodedMathChar {
+            text: s.to_owned(),
+            variant: MathVariant::Plain,
+        });
+    }
+    if lower.contains("mathtt") {
+        let s = match c {
+            0x02 => "⟵",
+            0x03 => "⟶",
+            0x04 => "⟷",
+            0x05 => "⟸",
+            0x06 => "⟹",
+            0x07 => "⟺",
+            0x09 => "⟼",
+            0xB0 => "∐",
+            _ if c.is_ascii_alphanumeric() => {
+                return Some(DecodedMathChar {
+                    text: char::from(c).to_string(),
+                    variant: MathVariant::Monospace,
+                });
+            }
+            _ => return None,
+        };
+        return Some(DecodedMathChar {
+            text: s.to_owned(),
+            variant: MathVariant::Plain,
+        });
+    }
+    None
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1358,5 +1744,18 @@ mod tests {
         assert_eq!(decode_math_char("ntxmia", 44, 4).text, "𝟙");
         assert_eq!(decode_math_char("txmiaX", 43, 4).text, "𝟘");
         assert_eq!(decode_math_char("ntxmia", 56, 4).text, "∉");
+        // newtxmath AMSm (ntxsym): 0xD8 = \checkmark, 0x83 = \square, 0x3F = \varnothing
+        assert_eq!(decode_math_char("ntxsym", 0xD8, 2).text, "✓");
+        assert_eq!(decode_math_char("ntxsym", 0x83, 2).text, "□");
+        assert_eq!(decode_math_char("ntxsym", 0x3F, 2).text, "∅");
+        // STIX math fonts (LS1/LS2)
+        assert_eq!(decode_math_char("stix-mathrm", 0x9D, 0).text, "×");
+        assert_eq!(decode_math_char("stix-mathrm", 0x2C, 0).text, "±");
+        assert_eq!(decode_math_char("stix-mathrm", 0x2A, 0).text, "−");
+        assert_eq!(decode_math_char("stix-mathrm", 0x3C, 0).text, "∗");
+        assert_eq!(decode_math_char("stix-mathrm", 0xA8, 0).text, "′");
+        assert_eq!(decode_math_char("stix-mathscr", 0x0C, 2).text, "·");
+        assert_eq!(decode_math_char("stix-mathit", 0x14, 1).text, "κ");
+        assert_eq!(decode_math_char("stix-mathex", 0xB3, 3).text, "∑");
     }
 }

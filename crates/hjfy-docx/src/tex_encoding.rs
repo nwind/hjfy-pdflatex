@@ -98,6 +98,35 @@ pub fn decode_text_char(cp: u32, is_cjk: bool, tex_font_name: &str) -> Option<St
         return Some(s.to_owned());
     }
 
+    // Text-mode bbding (`bbding10`, e.g. `\Envelope` = 0x29 ')' -> ✉, `\Checkmark` = 0x33 -> ✓)
+    if base.starts_with("bbding") {
+        let s = match b {
+            0x29 => "✉", // \Envelope
+            0x2A => "☎", // \Phone
+            0x33 => "✓", // \Checkmark
+            0x34 => "✔", // \CheckmarkBold
+            0x37 => "✗", // \XSolid
+            0x38 => "✘", // \XSolidBold
+            0x48 => "★",
+            0x49 => "☆",
+            _ => return None,
+        };
+        return Some(s.to_owned());
+    }
+
+    // Text-mode newtxmath AMSm (`ntxsym`, `ntxbsym`, `txsym`, e.g. `\checkmark` = 0xD8)
+    if base.contains("ntxsym") || base.contains("ntxbsym") || base.contains("txsym") {
+        let s = match b {
+            0xD8 => "✓",
+            0x83 => "□",
+            0x84 => "■",
+            0x86 => "♢",
+            0x87 => "♦",
+            _ => return None,
+        };
+        return Some(s.to_owned());
+    }
+
     // Skip proprietary icon fonts (FontAwesome5, Academicons, bbding) so PUA
     // icon slots don't turn into garbled T1 accented letters (`ĂWebsite ğGitHub`).
     if is_icon_font(&lower) {
@@ -704,5 +733,8 @@ mod tests {
         // TS1 oldstyle (`*9c`, e.g. mathpazo/tufte-book `pplr9c`) \copyright 0xA9 -> ©
         assert_eq!(detect_text_encoding("pplr9c#t1"), TexTextEncoding::Ts1);
         assert_eq!(decode_text_char(0xA9, false, "pplr9c#t1").as_deref(), Some("©"));
+        // bbding \Envelope (0x29) and newtxmath ntxsym \checkmark (0xD8)
+        assert_eq!(decode_text_char(0x29, false, "bbding10").as_deref(), Some("✉"));
+        assert_eq!(decode_text_char(0xD8, false, "ntxsym").as_deref(), Some("✓"));
     }
 }

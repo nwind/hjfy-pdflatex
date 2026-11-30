@@ -237,6 +237,44 @@ fn emit_nodes_rec(
                 continue;
             }
         }
+        // Fuse amsmath empty-base accent_noad (`\bar{\boldsymbol{\delta}}^{(i)}` emits
+        // `Accent { base: [] }` immediately followed by `Scripts { base: δ, ... }` or target node).
+        if i + 1 < nodes.len()
+            && let MathNode::Accent {
+                ref accent_char,
+                ref base,
+            } = nodes[i]
+            && base.is_empty()
+        {
+            match &nodes[i + 1] {
+                MathNode::Scripts {
+                    base: sb_base,
+                    sub,
+                    sup,
+                } => {
+                    let accented = MathNode::Scripts {
+                        base: Box::new(MathNode::Accent {
+                            accent_char: accent_char.clone(),
+                            base: vec![(**sb_base).clone()],
+                        }),
+                        sub: sub.clone(),
+                        sup: sup.clone(),
+                    };
+                    emit_node(out, &accented, is_display, arena);
+                    i += 2;
+                    continue;
+                }
+                next_node => {
+                    let accented = MathNode::Accent {
+                        accent_char: accent_char.clone(),
+                        base: vec![next_node.clone()],
+                    };
+                    emit_node(out, &accented, is_display, arena);
+                    i += 2;
+                    continue;
+                }
+            }
+        }
         // Check for n-ary operator with optional scripts followed by integrand/summand
         if let Some(consumed) = try_emit_nary(out, &nodes[i..], is_display, arena) {
             i += consumed;

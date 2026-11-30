@@ -1072,6 +1072,19 @@ static inline void hjfy_docx_extract_box_text_rec(halfword p, char *buf, size_t 
                 if (sym != 0) {
                     hjfy_docx_append_utf8_buf(sym, buf, pos, cap);
                 }
+            } else if (strstr(tfn, "bbding") != NULL || strstr(tfn, "pzd") != NULL) {
+                uint32_t sym = 0;
+                if (ch == 0x29) sym = 0x2709;      /* ✉ \Envelope / \ding{41} */
+                else if (ch == 0x25 || ch == 0x2A) sym = 0x260E; /* ☎ \Phone / \ding{37} */
+                else if (ch == 0x33) sym = 0x2713; /* ✓ \Checkmark / \ding{51} */
+                else if (ch == 0x34) sym = 0x2714; /* ✔ \CheckmarkBold / \ding{52} */
+                else if (ch == 0x37) sym = 0x2717; /* ✗ \XSolid / \ding{55} */
+                else if (ch == 0x38) sym = 0x2718; /* ✘ \XSolidBold / \ding{56} */
+                else if (ch == 0x46) sym = 0x2726; /* ✦ \ding{70} */
+                else if (ch == 0x48) sym = 0x2605; /* ★ \ding{72} */
+                if (sym != 0) {
+                    hjfy_docx_append_utf8_buf(sym, buf, pos, cap);
+                }
             } else if (ch >= 0x20 && ch <= 0x7E) {
                 hjfy_docx_append_utf8_buf(ch, buf, pos, cap);
             }
