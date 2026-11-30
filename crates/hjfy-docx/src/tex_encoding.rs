@@ -50,6 +50,9 @@ pub fn detect_text_encoding(tex_font_name: &str) -> TexTextEncoding {
 fn is_icon_font(lower: &str) -> bool {
     let base = lower.trim_end_matches("#t1");
     base.starts_with("fa5")
+        || base.starts_with("fa6")
+        || base.starts_with("fa7")
+        || base.starts_with("fa-")
         || base.contains("fontawesome")
         || base.starts_with("academicons")
         || base.starts_with("marvosym")
@@ -159,15 +162,36 @@ pub fn decode_text_char(cp: u32, is_cjk: bool, tex_font_name: &str) -> Option<St
         };
     }
 
-    // Text-mode TeX math symbol fonts (`cmsy`, `txsy`, `pxsy`, `lmsy`, `ntxsy`,
-    // e.g. revtex author footnote markers `†` = 0x79, `‡` = 0x7A, `§` = 0x78)
+    // Text-mode TeX math symbol fonts (OMS: `cmsy`, `txsy`, `pxsy`, `lmsy`, `ntxsy`, `*7y`,
+    // e.g. revtex author footnote markers `†` = 0x79, `‡` = 0x7A, `§` = 0x78, `\textbar` = 0x6A)
     if base.contains("cmsy")
         || base.contains("txsy")
         || base.contains("pxsy")
         || base.contains("lmsy")
         || base.contains("ntxsy")
+        || base.ends_with("7y")
     {
         return decode_text_oms(b).map(str::to_owned);
+    }
+
+    // Text-mode TeX math italic fonts (OML: `cmmi`, `lmmi`, `txmi`, `pxmi`, `ntxmi`, `*7m`,
+    // used by LaTeX OT1 `\textless` = 0x3C `<` and `\textgreater` = 0x3E `>`)
+    if base.starts_with("cmmi")
+        || base.starts_with("lmmi")
+        || base.contains("txmi")
+        || base.contains("pxmi")
+        || base.ends_with("7m")
+    {
+        let s = match b {
+            0x3A => ".",
+            0x3B => ",",
+            0x3C => "<",
+            0x3D => "/",
+            0x3E => ">",
+            0x3F => "⋆",
+            _ => return ascii_str(b).map(str::to_owned),
+        };
+        return Some(s.to_owned());
     }
 
     let enc = detect_text_encoding(tex_font_name);
@@ -736,5 +760,9 @@ mod tests {
         // bbding \Envelope (0x29) and newtxmath ntxsym \checkmark (0xD8)
         assert_eq!(decode_text_char(0x29, false, "bbding10").as_deref(), Some("✉"));
         assert_eq!(decode_text_char(0xD8, false, "ntxsym").as_deref(), Some("✓"));
+        // FontAwesome6 (`fa6*`) skipped cleanly, and OT1 \textless/\textgreater via OML cmmi9
+        assert_eq!(decode_text_char(0x42, false, "fa6free2#t1"), None);
+        assert_eq!(decode_text_char(0x3C, false, "cmmi9").as_deref(), Some("<"));
+        assert_eq!(decode_text_char(0x3E, false, "cmmi9").as_deref(), Some(">"));
     }
 }

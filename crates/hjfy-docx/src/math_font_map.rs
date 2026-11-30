@@ -1247,8 +1247,14 @@ fn decode_msam(c: u8) -> Option<&'static str> {
         0x3B => "≓",
         0x36 => "⩽",
         0x37 => "⩽",
+        0x38 => "⊜",
         0x3E => "⩾",
         0x3F => "⩾",
+        0x42 => "⊲",
+        0x43 => "⊳",
+        0x44 => "⊴",
+        0x45 => "⊵",
+        0x46 => "★",
         0x48 => "△",
         0x49 => "▽",
         0x4A => "◁",
@@ -1259,7 +1265,11 @@ fn decode_msam(c: u8) -> Option<&'static str> {
         0x4F => "▼",
         0x50 => "∴",
         0x51 => "∵",
+        0x55 => "¥",
         0x58 => "✓",
+        0x59 => "⊻",
+        0x5A => "⊼",
+        0x5B => "⌆",
         0x5C => "∠",
         0x5D => "∡",
         0x5E => "∢",
@@ -1268,8 +1278,14 @@ fn decode_msam(c: u8) -> Option<&'static str> {
         0x62 => "≈",
         0x70 => "⌜",
         0x71 => "⌝",
+        0x72 => "®",
+        0x73 => "Ⓢ",
         0x78 => "⌞",
         0x79 => "⌟",
+        0x7A => "✠",
+        0x7D => "⊚",
+        0x7E => "⊛",
+        0x7F => "⊝",
         _ => return None,
     };
     Some(s)
@@ -1727,6 +1743,10 @@ mod tests {
         assert_eq!(real.variant, MathVariant::DoubleStruck);
         let pm = decode_math_char("cmsy10", 0x06, 2);
         assert_eq!(pm.text, "±");
+        // msam10 circled binary operators (\circledcirc = 0x7D, \circledast = 0x7E, \circleddash = 0x7F)
+        assert_eq!(decode_math_char("msam10", 0x7D, 4).text, "⊚");
+        assert_eq!(decode_math_char("msam10", 0x7E, 4).text, "⊛");
+        assert_eq!(decode_math_char("msam10", 0x7F, 4).text, "⊝");
     }
 
     #[test]

@@ -372,8 +372,18 @@ impl MathTreeBuilder {
             }
             MATH_OP_RIGHT_DELIM => {
                 let right = decode_delimiter(s, (a & 0xFF) as u8, (b & 0xFF) as u8);
-                if let Some(BuilderFrame::Delim { left, body }) = self.stack.pop() {
-                    self.push_node(MathNode::Delimiter { left, right, body });
+                if matches!(self.stack.last(), Some(BuilderFrame::Delim { .. })) {
+                    if let Some(BuilderFrame::Delim { left, body }) = self.stack.pop() {
+                        self.push_node(MathNode::Delimiter { left, right, body });
+                    }
+                } else if let Some(r) = right {
+                    // Never pop BuilderFrame::Root on an unmatched delimiter; emit as symbol.
+                    self.push_node(MathNode::Symbol {
+                        text: r,
+                        variant: MathVariant::Plain,
+                        is_large_op: false,
+                        limits_mode: 0,
+                    });
                 }
             }
             MATH_OP_MATRIX_START => {
@@ -539,4 +549,24 @@ fn is_nary_operator(s: &str) -> bool {
             | "⨅"
             | "⨆"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unmatched_right_delim_never_pops_root_and_middle_preserves_body() {
+        let mut b = MathTreeBuilder::new(1, true);
+        b.push_op(MATH_OP_LEFT_DELIM, b'[' as u32, 0, "cmr10");
+        b.push_op(MATH_OP_SYMBOL, b'x' as u32, (16 << 8) | 1, "cmmi10");
+        // Simulate \middle| emitted as inline symbol + stray extra right delim
+        b.push_op(MATH_OP_SYMBOL, 0x6A, (19 << 8) | 2, "cmsy10");
+        b.push_op(MATH_OP_SYMBOL, b'y' as u32, (16 << 8) | 1, "cmmi10");
+        b.push_op(MATH_OP_RIGHT_DELIM, b']' as u32, 0, "cmr10");
+        b.push_op(MATH_OP_RIGHT_DELIM, b']' as u32, 0, "cmr10");
+        let m = b.finish();
+        assert_eq!(m.nodes.len(), 2);
+        assert!(matches!(m.nodes[0], MathNode::Delimiter { .. }));
+    }
 }

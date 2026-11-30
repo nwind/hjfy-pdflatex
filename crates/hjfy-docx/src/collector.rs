@@ -801,7 +801,7 @@ fn promote_role_from_bookmarks(par: &mut CapturedParagraph) {
 
 fn strip_leading_enum_label(s: &str) -> Option<&str> {
     let trimmed = s.trim_start();
-    // Matches "1. ", "(a) ", "i. ", "A. "
+    // Matches "(a) ", "(1) ", "1. ", "1) ", "i. ", "a) ", "A. "
     if let Some(rest) = trimmed.strip_prefix('(')
         && let Some(idx) = rest.find(')')
         && idx > 0
@@ -810,7 +810,7 @@ fn strip_leading_enum_label(s: &str) -> Option<&str> {
     {
         return Some(rest[idx + 1..].trim_start());
     }
-    if let Some(idx) = trimmed.find('.')
+    if let Some(idx) = trimmed.find(['.', ')'])
         && idx > 0
         && idx <= 4
         && trimmed[..idx].chars().all(|c| c.is_ascii_alphanumeric())
@@ -1176,5 +1176,8 @@ mod tests {
         refine_paragraph_post_capture(&mut par);
         assert_eq!(par.inlines.len(), 2);
         assert!(matches!(par.inlines[1], InlineNode::FootnoteRef { footnote_id: 7 }));
+        assert_eq!(strip_leading_enum_label("1) Interleaved"), Some("Interleaved"));
+        assert_eq!(strip_leading_enum_label("(a) First"), Some("First"));
+        assert_eq!(strip_leading_enum_label("2. Second"), Some("Second"));
     }
 }

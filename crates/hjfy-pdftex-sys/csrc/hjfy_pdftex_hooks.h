@@ -1518,12 +1518,19 @@ static inline void hjfy_docx_walk_mlist(uint32_t math_id, halfword q, smallnumbe
             hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_LEFT_DELIM, (uint32_t)dcode, (uint32_t)dfam, dtfn, strlen(dtfn));
             break;
         }
-        case 31: { /* right_noad */
+        case 31: { /* right_noad (b1 == 0: \right, b1 == 1: e-TeX \middle) */
             uint8_t dfam = (uint8_t)zmem[q + 1].qqqq.b0;
             uint8_t dcode = (uint8_t)zmem[q + 1].qqqq.b1;
             char dtfn[64];
             hjfy_read_tex_font_name(zeqtb[27693 + (integer)dfam].hh.v.RH, dtfn, sizeof(dtfn));
-            hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_RIGHT_DELIM, (uint32_t)dcode, (uint32_t)dfam, dtfn, strlen(dtfn));
+            if (zmem[q].hh.b1 == 1) {
+                /* \middle delimiter: emit as inline symbol inside current \left...\right group */
+                if (dcode != 0 || dfam != 0) {
+                    hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_SYMBOL, (uint32_t)dcode, (19u << 8) | (uint32_t)dfam, dtfn, strlen(dtfn));
+                }
+            } else {
+                hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_RIGHT_DELIM, (uint32_t)dcode, (uint32_t)dfam, dtfn, strlen(dtfn));
+            }
             break;
         }
         default:
@@ -2170,11 +2177,17 @@ static inline int hjfy_docx_subtree_has_anchor(halfword p, int depth) {
  * Reject wrapped body-text lines like "Fig. 3, a future touchdown..." by requiring a genuine
  * caption delimiter ('.', ':', or end-of-line after the figure/table number). */
 static inline int hjfy_docx_is_caption_hbox(halfword hlist) {
+    /* Standard LaTeX single-line \@makecaption puts `\hfil #1: #2\hfil` (centered).
+     * Reject left-aligned/justified wrapped prose lines (e.g. "Fig. 9. The model...")
+     * that happen to begin with "Fig. N." after a line break inside a paragraph. */
+    if (hjfy_docx_detect_cell_align(hlist) != 1) return 0;
     char txt[128];
     txt[0] = '\0';
     size_t pos = 0;
     hjfy_docx_extract_box_text_rec(hlist, txt, &pos, sizeof(txt), 0);
     if (pos < 4) return 0;
+    while (pos > 0 && txt[pos - 1] == ' ') pos--;
+    if (pos == 0 || txt[pos - 1] == '-') return 0;
     const char *s = txt;
     while (*s == ' ') s++;
     /* CJK captions: 图 / 表 */
