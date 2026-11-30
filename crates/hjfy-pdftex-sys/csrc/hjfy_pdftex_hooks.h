@@ -913,6 +913,46 @@ static inline void hjfy_docx_append_utf8_buf(uint32_t cp, char *buf, size_t *pos
     buf[*pos] = '\0';
 }
 
+/* Decode OMX (cmex/lmex/txex) or mathx extensible delimiter glyph slots inside \bigl/\Bigl boxes. */
+static inline uint32_t hjfy_docx_decode_omx_delim(const char *tfn, uint32_t ch) {
+    if (strstr(tfn, "mathx") != NULL) {
+        if (ch <= 0x06) return '(';
+        if (ch == 0x07) return '|';
+        if (ch >= 0x08 && ch <= 0x0E) return ')';
+        if (ch == 0x0F) return 0x2016; /* ‖ */
+        if (ch >= 0x10 && ch <= 0x16) return '[';
+        if (ch >= 0x18 && ch <= 0x1F) return ']';
+        if (ch >= 0x20 && ch <= 0x27) return '{';
+        if (ch >= 0x28 && ch <= 0x2F) return '}';
+        if (ch >= 0x40 && ch <= 0x43) return 0x27E8; /* ⟨ */
+        if (ch >= 0x44 && ch <= 0x47) return 0x27E9; /* ⟩ */
+        if (ch >= 0x50 && ch <= 0x53) return 0x2308; /* ⌈ */
+        if (ch >= 0x54 && ch <= 0x57) return 0x2309; /* ⌉ */
+        if (ch >= 0x58 && ch <= 0x5B) return 0x230A; /* ⌊ */
+        if (ch >= 0x5C && ch <= 0x5F) return 0x230B; /* ⌋ */
+        return 0;
+    }
+    switch (ch) {
+    case 0x00: case 0x10: case 0x12: case 0x20: case 0x30: return '(';
+    case 0x01: case 0x11: case 0x13: case 0x21: case 0x31: return ')';
+    case 0x02: case 0x14: case 0x22: case 0x32: return '[';
+    case 0x03: case 0x15: case 0x23: case 0x33: return ']';
+    case 0x04: case 0x16: case 0x24: case 0x34: return 0x230A; /* ⌊ */
+    case 0x05: case 0x17: case 0x25: case 0x35: return 0x230B; /* ⌋ */
+    case 0x06: case 0x18: case 0x26: case 0x36: return 0x2308; /* ⌈ */
+    case 0x07: case 0x19: case 0x27: case 0x37: return 0x2309; /* ⌉ */
+    case 0x08: case 0x1A: case 0x28: case 0x38: case 0x6E: return '{';
+    case 0x09: case 0x1B: case 0x29: case 0x39: case 0x6F: return '}';
+    case 0x0A: case 0x1C: case 0x2A: case 0x3A: return 0x27E8; /* ⟨ */
+    case 0x0B: case 0x1D: case 0x2B: case 0x3B: return 0x27E9; /* ⟩ */
+    case 0x0C: case 0x3C: return '|';
+    case 0x0D: case 0x3D: return 0x2016; /* ‖ */
+    case 0x0E: case 0x1E: case 0x2C: return '/';
+    case 0x0F: case 0x1F: case 0x2D: return 0x2216; /* ∖ */
+    default: return 0;
+    }
+}
+
 static inline void hjfy_docx_extract_box_text_rec(halfword p, char *buf, size_t *pos, size_t cap, int depth) {
     if (depth > 12) return;
     while (p != -268435455L && *pos + 4 < cap) {
@@ -921,7 +961,27 @@ static inline void hjfy_docx_extract_box_text_rec(halfword p, char *buf, size_t 
             uint32_t ch = (uint32_t)zmem[p].hh.b1;
             char tfn[64];
             hjfy_read_tex_font_name(f, tfn, sizeof(tfn));
-            if (strstr(tfn, "cmsy") != NULL || strstr(tfn, "txsy") != NULL || strstr(tfn, "lmsy") != NULL) {
+            if (strstr(tfn, "cmex") != NULL || strstr(tfn, "lmex") != NULL
+                || strstr(tfn, "txex") != NULL || strstr(tfn, "pxex") != NULL
+                || strstr(tfn, "mathx") != NULL) {
+                uint32_t d = hjfy_docx_decode_omx_delim(tfn, ch);
+                if (d != 0) {
+                    hjfy_docx_append_utf8_buf(d, buf, pos, cap);
+                }
+            } else if (strstr(tfn, "matha") != NULL) {
+                uint32_t sym = 0;
+                if (ch == 0x70) sym = '(';
+                else if (ch == 0x71) sym = ')';
+                else if (ch == 0x72) sym = '[';
+                else if (ch == 0x73) sym = ']';
+                else if (ch == 0x74) sym = '{';
+                else if (ch == 0x75) sym = '}';
+                else if (ch == 0x78) sym = 0x27E8;
+                else if (ch == 0x79) sym = 0x27E9;
+                else if (ch == 0x7C) sym = '|';
+                else if (ch == 0x7D) sym = 0x2016;
+                if (sym != 0) hjfy_docx_append_utf8_buf(sym, buf, pos, cap);
+            } else if (strstr(tfn, "cmsy") != NULL || strstr(tfn, "txsy") != NULL || strstr(tfn, "lmsy") != NULL) {
                 uint32_t sym = 0;
                 if (ch == 0x79) sym = 0x2020;      /* † */
                 else if (ch == 0x7A) sym = 0x2021; /* ‡ */
@@ -930,6 +990,16 @@ static inline void hjfy_docx_extract_box_text_rec(halfword p, char *buf, size_t 
                 else if (ch == 0x7B) sym = 0x00B6; /* ¶ */
                 else if (ch == 0x0F) sym = 0x2022; /* • */
                 else if (ch == 0x00) sym = 0x2212; /* − */
+                else if (ch == 0x62) sym = 0x230A; /* ⌊ */
+                else if (ch == 0x63) sym = 0x230B; /* ⌋ */
+                else if (ch == 0x64) sym = 0x2308; /* ⌈ */
+                else if (ch == 0x65) sym = 0x2309; /* ⌉ */
+                else if (ch == 0x66) sym = '{';
+                else if (ch == 0x67) sym = '}';
+                else if (ch == 0x68) sym = 0x27E8; /* ⟨ */
+                else if (ch == 0x69) sym = 0x27E9; /* ⟩ */
+                else if (ch == 0x6A) sym = '|';
+                else if (ch == 0x6B) sym = 0x2016; /* ‖ */
                 if (sym != 0) {
                     hjfy_docx_append_utf8_buf(sym, buf, pos, cap);
                 }
@@ -938,7 +1008,30 @@ static inline void hjfy_docx_extract_box_text_rec(halfword p, char *buf, size_t 
             }
         } else {
             quarterword t = zmem[p].hh.b0;
-            if (t == 0 || t == 1 || t == 13) {
+            if (t == 1) { /* vlist_node: check for stacked extensible OMX delimiter (\Biggl\{ etc.) */
+                halfword inner = zmem[p + 5].hh.v.RH;
+                int handled_ext = 0;
+                if (inner != -268435455L && inner < himemmin && zmem[inner].hh.b0 == 0) {
+                    halfword first_c = zmem[inner + 5].hh.v.RH;
+                    if (first_c != -268435455L && first_c >= himemmin) {
+                        internalfontnumber f = (internalfontnumber)zmem[first_c].hh.b0;
+                        uint32_t ch = (uint32_t)zmem[first_c].hh.b1;
+                        char tfn[64];
+                        hjfy_read_tex_font_name(f, tfn, sizeof(tfn));
+                        if (strstr(tfn, "cmex") != NULL || strstr(tfn, "lmex") != NULL
+                            || strstr(tfn, "txex") != NULL || strstr(tfn, "mathx") != NULL) {
+                            uint32_t d = hjfy_docx_decode_omx_delim(tfn, ch);
+                            if (d != 0) {
+                                hjfy_docx_append_utf8_buf(d, buf, pos, cap);
+                                handled_ext = 1;
+                            }
+                        }
+                    }
+                }
+                if (!handled_ext) {
+                    hjfy_docx_extract_box_text_rec(inner, buf, pos, cap, depth + 1);
+                }
+            } else if (t == 0 || t == 13) {
                 hjfy_docx_extract_box_text_rec(zmem[p + 5].hh.v.RH, buf, pos, cap, depth + 1);
             } else if (t == 6) { /* ligature_node */
                 hjfy_docx_extract_box_text_rec(zmem[p + 1].hh.v.RH, buf, pos, cap, depth + 1);
@@ -1408,9 +1501,15 @@ static inline void hjfy_docx_walk_hlist_nodes(
                     uint32_t ch = (uint32_t)zmem[p + 1].hh.b1;
                     hjfy_docx_par_push_char(par_id, ch, 0, tfn, "", "", "", fsize);
                 }
-            } else if (t == 10) { /* glue_node */
+            } else if (t == 10) { /* glue_node: natural >= 1pt OR stretchable \hfil/\hfill/\dotfill */
                 halfword spec = zmem[p + 1].hh.v.LH;
-                if (spec != -268435455L && zmem[spec + 1].cint >= 65536) { /* >= 1.0pt (covers 7-8pt footnote/bib spaces) */
+                if (spec != -268435455L
+                    && (zmem[spec + 1].cint >= 65536
+                        || (zmem[spec].hh.b0 > 0 && zmem[spec + 2].cint > 0))) {
+                    hjfy_docx_par_push_space(par_id);
+                }
+            } else if (t == 11) { /* kern_node: treat wide explicit spacing (\quad / \enspace >= 4pt) as space */
+                if (zmem[p + 1].cint >= 262144) {
                     hjfy_docx_par_push_space(par_id);
                 }
             } else if (t == 0) { /* nested hlist_node (e.g. \mbox, accent box, \Gscale@box) */

@@ -1227,11 +1227,50 @@ fn build_footnotes_xml(
             for par_id in &fn_body.par_ids {
                 if let Some(par) = arena.paragraphs.get(par_id) {
                     out.push_str("<w:p><w:pPr><w:pStyle w:val=\"FootnoteText\"/></w:pPr>");
+                    let mut strip_leading_num = false;
                     if first {
                         out.push_str("<w:r><w:rPr><w:rStyle w:val=\"FootnoteReference\"/></w:rPr><w:footnoteRef/></w:r><w:r><w:t xml:space=\"preserve\"> </w:t></w:r>");
                         first = false;
+                        strip_leading_num = true;
                     }
+                    let id_str = docx_id.to_string();
                     for inl in &par.inlines {
+                        if strip_leading_num {
+                            match inl {
+                                InlineNode::Text { text, style } => {
+                                    let t = text.trim();
+                                    if t.is_empty() {
+                                        continue;
+                                    }
+                                    strip_leading_num = false;
+                                    if t == id_str {
+                                        continue;
+                                    }
+                                    if let Some(rest) = t.strip_prefix(&id_str)
+                                        && (rest.is_empty() || rest.starts_with(' ') || rest.starts_with('.'))
+                                    {
+                                        let cleaned = rest.trim_start_matches(['.', ' ']);
+                                        if !cleaned.is_empty() {
+                                            emit_text_run(&mut out, cleaned, style, false, false, None);
+                                        }
+                                        continue;
+                                    }
+                                }
+                                InlineNode::Math { math_id, .. } => {
+                                    strip_leading_num = false;
+                                    if arena
+                                        .maths
+                                        .get(math_id)
+                                        .is_some_and(|m| is_footnote_mark_math(m, &id_str))
+                                    {
+                                        continue;
+                                    }
+                                }
+                                _ => {
+                                    strip_leading_num = false;
+                                }
+                            }
+                        }
                         emit_inline(&mut out, inl, arena, fn_rels, false, false, None);
                     }
                     out.push_str("</w:p>");
@@ -1248,6 +1287,38 @@ fn build_footnotes_xml(
 
     out.push_str("</w:footnotes>");
     out
+}
+
+fn is_footnote_mark_math(math: &crate::math_noad::CapturedMath, id_str: &str) -> bool {
+    if math.nodes.len() != 1 {
+        return false;
+    }
+    if let crate::math_noad::MathNode::Scripts {
+        base,
+        sub: None,
+        sup: Some(sup),
+    } = &math.nodes[0]
+    {
+        let base_empty = match base.as_ref() {
+            crate::math_noad::MathNode::Text(s) => s.trim().is_empty(),
+            crate::math_noad::MathNode::Group(v) => v.is_empty(),
+            _ => false,
+        };
+        if !base_empty {
+            return false;
+        }
+        let mut txt = String::new();
+        for n in sup {
+            match n {
+                crate::math_noad::MathNode::Text(s)
+                | crate::math_noad::MathNode::Symbol { text: s, .. } => txt.push_str(s),
+                _ => return false,
+            }
+        }
+        let t = txt.trim();
+        return t == id_str || matches!(t, "*" | "∗" | "†" | "‡" | "§" | "¶");
+    }
+    false
 }
 
 fn build_part_rels_xml(rels: &RelRegistry) -> String {
