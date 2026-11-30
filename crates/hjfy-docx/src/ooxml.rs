@@ -596,12 +596,13 @@ fn estimate_math_table_max_row_width(tid: HandleId, arena: &DocumentArena, depth
 
 fn block_is_wide_display_math(block: &CommittedBlock, arena: &DocumentArena) -> bool {
     match block {
-        CommittedBlock::DisplayMath { math_id, .. } => arena
-            .maths
-            .get(math_id)
-            .is_some_and(|m| estimate_math_nodes_width(&m.nodes, arena, 0) >= 58),
+        CommittedBlock::DisplayMath { math_id, eqno } => arena.maths.get(math_id).is_some_and(|m| {
+            let has_eqno = eqno.is_some() || m.eqno.is_some();
+            let threshold = if has_eqno { 48 } else { 54 };
+            estimate_math_nodes_width(&m.nodes, arena, 0) >= threshold
+        }),
         CommittedBlock::Table(tid) => arena.tables.get(tid).is_some_and(|tbl| {
-            tbl.is_math_align && estimate_math_table_max_row_width(*tid, arena, 0) >= 58
+            tbl.is_math_align && estimate_math_table_max_row_width(*tid, arena, 0) >= 54
         }),
         _ => false,
     }

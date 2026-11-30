@@ -773,8 +773,15 @@ fn refine_paragraph_post_capture(par: &mut CapturedParagraph, first_is_math_bull
 
     // Recover list items whose paragraph was closed by `\[` / `\begin{equation}` / `\begin{align}`,
     // which temporarily overwrote `\@currenvir` to the display math env before `linebreak()` ran.
+    let is_section_bookmark = par.bookmarks.iter().any(|b| {
+        b.starts_with("chapter.")
+            || b.starts_with("section.")
+            || b.starts_with("subsection.")
+            || b.starts_with("subsubsection.")
+    });
     if par.role == BlockRole::Paragraph
         && !par.is_restricted_cell
+        && !is_section_bookmark
         && par.list_depth > 0
         && is_display_math_env(&par.env_name)
     {

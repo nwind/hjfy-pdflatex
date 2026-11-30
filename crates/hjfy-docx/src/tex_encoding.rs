@@ -659,10 +659,17 @@ fn decode_text_oms(b: u8) -> Option<&'static str> {
 
 fn decode_ts1(b: u8) -> Option<&'static str> {
     match b {
+        0x18 => Some("←"),
+        0x19 => Some("→"),
         0x24 => Some("$"),
         0x27 => Some("'"),
         0x2A => Some("*"),
         0x2D => Some("-"),
+        0x3C => Some("⟨"),
+        0x3D => Some("−"),
+        0x3E => Some("⟩"),
+        0x5E => Some("↑"),
+        0x5F => Some("↓"),
         0x84 => Some("†"),
         0x85 => Some("‡"),
         0x87 => Some("‰"),
@@ -764,5 +771,9 @@ mod tests {
         assert_eq!(decode_text_char(0x42, false, "fa6free2#t1"), None);
         assert_eq!(decode_text_char(0x3C, false, "cmmi9").as_deref(), Some("<"));
         assert_eq!(decode_text_char(0x3E, false, "cmmi9").as_deref(), Some(">"));
+        // TS1 \textminus (0x3D -> −) and arrows
+        assert_eq!(decode_text_char(0x3D, false, "tcrm1000").as_deref(), Some("−"));
+        assert_eq!(decode_text_char(0x5E, false, "tcrm1000").as_deref(), Some("↑"));
+        assert_eq!(decode_text_char(0x5F, false, "tcrm1000").as_deref(), Some("↓"));
     }
 }

@@ -181,6 +181,37 @@ fn unwrap_outer_eq_table(tbl_id: u32, arena: &DocumentArena) -> Option<(u32, Str
                 let txt = par.plain_text();
                 let trimmed = txt.trim();
                 if trimmed.is_empty() {
+                    // Check if this cell holds a single inline math wrapping a nested table (e.g. `split` inside `equation`)
+                    let mut math_tbl: Option<u32> = None;
+                    let mut only_tbl_math = true;
+                    for inl in &par.inlines {
+                        match inl {
+                            InlineNode::Math { math_id, .. } => {
+                                if let Some(m) = arena.maths.get(math_id)
+                                    && m.nodes.len() == 1
+                                    && let MathNode::TableRef(sub_tid) = m.nodes[0]
+                                    && sub_tid != tbl_id
+                                    && math_tbl.is_none()
+                                {
+                                    math_tbl = Some(sub_tid);
+                                } else {
+                                    only_tbl_math = false;
+                                }
+                            }
+                            InlineNode::Text { text, .. } if text.trim().is_empty() => {}
+                            _ => {
+                                only_tbl_math = false;
+                            }
+                        }
+                    }
+                    if only_tbl_math
+                        && let Some(sub_tid) = math_tbl
+                    {
+                        if inner_tbl_id.is_some() {
+                            return None;
+                        }
+                        inner_tbl_id = Some(sub_tid);
+                    }
                     continue;
                 }
                 if looks_like_eqno_tag(trimmed) && eqno_text.is_none() {
@@ -670,7 +701,7 @@ fn emit_node(
         }
         MathNode::TableRef(tbl_id) => {
             if let Some(ar) = arena {
-                emit_table_ref_omml(out, *tbl_id, ar);
+                emit_table_ref_omml(out, *tbl_id, ar, is_display);
             }
         }
         MathNode::MathRef(mid) => {
@@ -701,11 +732,17 @@ fn is_eqarr_env(env_name: &str) -> bool {
     )
 }
 
-fn emit_table_ref_omml(out: &mut String, tbl_id: u32, arena: &DocumentArena) {
-    emit_table_ref_omml_rec(out, tbl_id, arena, 0);
+fn emit_table_ref_omml(out: &mut String, tbl_id: u32, arena: &DocumentArena, is_display: bool) {
+    emit_table_ref_omml_rec(out, tbl_id, arena, 0, is_display);
 }
 
-fn emit_table_ref_omml_rec(out: &mut String, tbl_id: u32, arena: &DocumentArena, depth: u8) {
+fn emit_table_ref_omml_rec(
+    out: &mut String,
+    tbl_id: u32,
+    arena: &DocumentArena,
+    depth: u8,
+    is_display: bool,
+) {
     if depth > 8 {
         return;
     }
@@ -713,7 +750,7 @@ fn emit_table_ref_omml_rec(out: &mut String, tbl_id: u32, arena: &DocumentArena,
         return;
     };
 
-    if is_eqarr_env(&tbl.env_name) {
+    if is_display && is_eqarr_env(&tbl.env_name) {
         out.push_str("<m:eqArr>");
         emit_eqarr_table_rows(out, tbl_id, arena, depth);
         out.push_str("</m:eqArr>");
@@ -759,18 +796,35 @@ fn emit_eqarr_table_rows(out: &mut String, tbl_id: u32, arena: &DocumentArena, d
         return;
     };
     for row in &tbl.rows {
-        // Check if this row simply wraps a nested eqArr table (e.g. `split` inside `equation`/`align`)
-        let mut flattened_sub_eqarr = false;
-        if row.cells.iter().any(|c| {
-            c.block_handles.iter().any(|&(k, hid)| {
-                k == ANCHOR_TABLE_START
+        // Only flatten a row into a nested eqArr when the row contains NO sibling
+        // non-empty math/text content outside the nested eqArr table (e.g. `split`
+        // inside `equation`, NOT a row that merely contains `\substack` in a subscript).
+        let mut has_nested_eqarr = false;
+        let mut has_sibling_content = false;
+        for c in &row.cells {
+            for &(k, hid) in &c.block_handles {
+                if k == ANCHOR_TABLE_START
                     && hid != tbl_id
                     && arena
                         .tables
                         .get(&hid)
                         .is_some_and(|st| is_eqarr_env(&st.env_name))
-            })
-        }) {
+                {
+                    has_nested_eqarr = true;
+                } else if (k == ANCHOR_MATH
+                    && arena.maths.get(&hid).is_some_and(|m| !m.nodes.is_empty()))
+                    || (k == ANCHOR_PAR
+                        && arena
+                            .paragraphs
+                            .get(&hid)
+                            .is_some_and(|p| !p.is_effectively_empty()))
+                {
+                    has_sibling_content = true;
+                }
+            }
+        }
+        let mut flattened_sub_eqarr = false;
+        if has_nested_eqarr && !has_sibling_content {
             for cell in &row.cells {
                 for &(k, hid) in &cell.block_handles {
                     if k == ANCHOR_TABLE_START
@@ -825,7 +879,7 @@ fn emit_math_cell_inlines(
         } else if kind == ANCHOR_TABLE_START && depth < 8 {
             if arena.tables.contains_key(&hid) {
                 *has_content = true;
-                emit_table_ref_omml_rec(out, hid, arena, depth + 1);
+                emit_table_ref_omml_rec(out, hid, arena, depth + 1, false);
             }
         } else if kind == ANCHOR_PAR
             && let Some(par) = arena.paragraphs.get(&hid)

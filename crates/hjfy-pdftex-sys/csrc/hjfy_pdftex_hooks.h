@@ -918,7 +918,7 @@ static inline uint8_t hjfy_docx_read_list_depth(void) {
     const char *name = "@listdepth";
     size_t nlen = 10;
     integer start = last + 1;
-    uint8_t depth = 1;
+    uint8_t depth = 0;
     if (start + (integer)nlen < bufsize) {
         for (size_t i = 0; i < nlen; ++i) {
             buffer[start + (integer)i] = (ASCIIcode)(unsigned char)name[i];
@@ -928,10 +928,10 @@ static inline uint8_t hjfy_docx_read_list_depth(void) {
             quarterword cmd = zeqtb[cs].hh.b0;
             if (cmd == 89) { /* char_given / countdef_token? Actually countdef is assign_int (73) */
                 integer val = zeqtb[cs].hh.v.RH;
-                if (val >= 1 && val <= 6) depth = (uint8_t)val;
+                if (val >= 0 && val <= 6) depth = (uint8_t)val;
             } else if (cmd == 73) {
                 integer val = zeqtb[zeqtb[cs].hh.v.RH].cint;
-                if (val >= 1 && val <= 6) depth = (uint8_t)val;
+                if (val >= 0 && val <= 6) depth = (uint8_t)val;
             }
         }
     }
@@ -1984,22 +1984,33 @@ static inline uint8_t hjfy_docx_detect_cell_align(halfword head) {
     return 0; /* Left */
 }
 
-/* Collect block anchors inside a table cell (for p{} columns or nested tables/math). */
+/* Collect block anchors inside a table cell (for p{} columns or nested tables/math).
+ * Never descend into inline math (`math_node` before..after): inner `\substack`/`bmatrix`
+ * `\halign` anchors belong to the enclosing `ANCHOR_MATH` AST (`MathNode::TableRef`), not
+ * directly to the outer cell, otherwise the surrounding math expression would be skipped. */
 static inline int hjfy_docx_collect_cell_anchors(uint32_t tbl_id, halfword p, int depth) {
     if (depth > 16) return 0;
     int found = 0;
+    int in_math = 0;
     while (p != -268435455L) {
         if (p < himemmin) {
-            if (HJFY_NODE_IS_DOCX_ANCHOR(p)) {
-                uint8_t k = HJFY_DOCX_ANCHOR_KIND(p);
-                uint32_t h = HJFY_DOCX_ANCHOR_HANDLE(p);
-                if (k == HJFY_DOCX_ANCHOR_PAR || k == HJFY_DOCX_ANCHOR_TABLE_START) {
-                    hjfy_docx_table_cell_add_block(tbl_id, k, h);
-                    found++;
+            quarterword t = zmem[p].hh.b0;
+            if (t == 9) { /* math_node: subtype 0 = before, 1 = after */
+                quarterword sub = zmem[p].hh.b1;
+                if (sub == 0) {
+                    in_math++;
+                } else if (sub == 1 && in_math > 0) {
+                    in_math--;
                 }
-            } else {
-                quarterword t = zmem[p].hh.b0;
-                if (t == 0 || t == 1) {
+            } else if (in_math == 0) {
+                if (HJFY_NODE_IS_DOCX_ANCHOR(p)) {
+                    uint8_t k = HJFY_DOCX_ANCHOR_KIND(p);
+                    uint32_t h = HJFY_DOCX_ANCHOR_HANDLE(p);
+                    if (k == HJFY_DOCX_ANCHOR_PAR || k == HJFY_DOCX_ANCHOR_TABLE_START) {
+                        hjfy_docx_table_cell_add_block(tbl_id, k, h);
+                        found++;
+                    }
+                } else if (t == 0 || t == 1) {
                     found += hjfy_docx_collect_cell_anchors(tbl_id, zmem[p + 5].hh.v.RH, depth + 1);
                 }
             }
