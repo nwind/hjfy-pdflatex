@@ -45,9 +45,14 @@ pub fn decode_math_char(tex_font_name: &str, code: u8, fam: u8) -> DecodedMathCh
         || lower.contains("dsrom"))
         && let Some(s) = decode_msbm(code)
     {
+        let variant = if code.is_ascii_uppercase() || code == 0x7C {
+            MathVariant::DoubleStruck
+        } else {
+            MathVariant::Plain
+        };
         return DecodedMathChar {
             text: s.to_owned(),
-            variant: MathVariant::DoubleStruck,
+            variant,
         };
     }
 
@@ -1332,10 +1337,34 @@ fn decode_msbm(c: u8) -> Option<&'static str> {
         0x3D => "↮",
         0x3F => "∅",
         0x40 => "∄",
-        0x6B => "k",
-        0x7C => "⋉",
-        0x7D => "⋊",
-        0x7E => "∖",
+        0x60 => "Ⅎ",
+        0x61 => "⅁",
+        0x66 => "℧",
+        0x67 => "ð",
+        0x68 => "≂",
+        0x69 => "ℶ",
+        0x6A => "ℷ",
+        0x6B => "ℸ",
+        0x6C => "⋖",
+        0x6D => "⋗",
+        0x6E => "⋉",
+        0x6F => "⋊",
+        0x70 => "∣",
+        0x71 => "∥",
+        0x72 => "∖",
+        0x73 => "∼",
+        0x74 => "≈",
+        0x75 => "≊",
+        0x76 => "⪸",
+        0x77 => "⪷",
+        0x78 => "↶",
+        0x79 => "↷",
+        0x7A => "ϝ",
+        0x7B => "ϰ",
+        0x7C => "k",
+        0x7D => "ℏ",
+        0x7E => "ℏ",
+        0x7F => "∍",
         _ => return None,
     };
     Some(s)
@@ -1747,6 +1776,13 @@ mod tests {
         assert_eq!(decode_math_char("msam10", 0x7D, 4).text, "⊚");
         assert_eq!(decode_math_char("msam10", 0x7E, 4).text, "⊛");
         assert_eq!(decode_math_char("msam10", 0x7F, 4).text, "⊝");
+        // msbm10 (\hbar = 0x7E, \hslash = 0x7D, \Bbbk = 0x7C, \smallsetminus = 0x72)
+        let hbar = decode_math_char("msbm10", 0x7E, 5);
+        assert_eq!(hbar.text, "ℏ");
+        assert_eq!(hbar.variant, MathVariant::Plain);
+        assert_eq!(decode_math_char("msbm10", 0x7D, 5).text, "ℏ");
+        assert_eq!(decode_math_char("msbm10", 0x72, 5).text, "∖");
+        assert_eq!(decode_math_char("msbm10", 0x7C, 5).variant, MathVariant::DoubleStruck);
     }
 
     #[test]

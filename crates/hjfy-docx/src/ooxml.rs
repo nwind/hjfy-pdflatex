@@ -925,6 +925,8 @@ fn emit_inline(
                         ..Default::default()
                     };
                     emit_text_run(out, &url_text, &style, false, false, size_override);
+                } else if let Some(ul_text) = try_extract_plain_underline_text(math) {
+                    emit_underlined_text_run(out, &ul_text, size_override);
                 } else {
                     emit_inline_omml(out, math, Some(arena));
                 }
@@ -1075,6 +1077,50 @@ fn emit_text_run(
     out.push_str("<w:t xml:space=\"preserve\">");
     push_xml_escaped(out, text);
     out.push_str("</w:t></w:r>");
+}
+
+fn emit_underlined_text_run(out: &mut String, text: &str, size_override: Option<u32>) {
+    if text.is_empty() {
+        return;
+    }
+    out.push_str("<w:r><w:rPr><w:u w:val=\"single\"/>");
+    if let Some(hp) = size_override {
+        out.push_str("<w:sz w:val=\"");
+        out.push_str(&hp.to_string());
+        out.push_str("\"/><w:szCs w:val=\"");
+        out.push_str(&hp.to_string());
+        out.push_str("\"/>");
+    }
+    out.push_str("</w:rPr><w:t xml:space=\"preserve\">");
+    push_xml_escaped(out, text);
+    out.push_str("</w:t></w:r>");
+}
+
+/// Detects LaTeX text-mode `\underline{...}` (which TeX expands to `$\underline{\hbox{...}}$`,
+/// producing a single `MathNode::Bar { is_over: false, base }` of pure `MathNode::Text` runs).
+/// Emitting as a native Word underlined run lets it inherit table cell font sizes and title styles.
+fn try_extract_plain_underline_text(math: &crate::math_noad::CapturedMath) -> Option<String> {
+    if math.nodes.len() != 1 {
+        return None;
+    }
+    let crate::math_noad::MathNode::Bar {
+        base,
+        is_over: false,
+    } = &math.nodes[0]
+    else {
+        return None;
+    };
+    if base.is_empty() {
+        return None;
+    }
+    let mut buf = String::new();
+    for node in base {
+        match node {
+            crate::math_noad::MathNode::Text(t) => buf.push_str(t),
+            _ => return None,
+        }
+    }
+    if buf.is_empty() { None } else { Some(buf) }
 }
 
 fn emit_table_or_math_align(
@@ -1617,7 +1663,12 @@ fn build_footnotes_xml(
                                         continue;
                                     }
                                     strip_leading_num = false;
-                                    if t == id_str {
+                                    if t == id_str
+                                        || (style.superscript
+                                            && t.len() <= 3
+                                            && (t.bytes().all(|b| b.is_ascii_digit())
+                                                || matches!(t, "*" | "∗" | "†" | "‡" | "§" | "¶")))
+                                    {
                                         continue;
                                     }
                                     if let Some(rest) = t.strip_prefix(&id_str)
@@ -1691,7 +1742,9 @@ fn is_footnote_mark_math(math: &crate::math_noad::CapturedMath, id_str: &str) ->
             }
         }
         let t = txt.trim();
-        return t == id_str || matches!(t, "*" | "∗" | "†" | "‡" | "§" | "¶");
+        let is_short_digits =
+            !t.is_empty() && t.len() <= 3 && t.bytes().all(|b| b.is_ascii_digit());
+        return t == id_str || is_short_digits || matches!(t, "*" | "∗" | "†" | "‡" | "§" | "¶");
     }
     false
 }
