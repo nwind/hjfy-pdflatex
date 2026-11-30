@@ -1,0 +1,246 @@
+//! Media preparation pipeline for `hjfy-docx`.
+//!
+//! - PNG / JPEG images from `\includegraphics` are embedded natively into `word/media/`.
+//! - PDF vector figures (`IMAGE_TYPE_PDF`) are rasterized in pure Rust via `hayro`
+//!   (300 DPI default, zero external binaries) through the `PdfRasterizer` trait.
+
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+
+use crate::ir::CapturedImage;
+
+/// `pdftexdir/image.h` constants.
+pub const IMAGE_TYPE_PDF: u8 = 1;
+pub const IMAGE_TYPE_PNG: u8 = 2;
+pub const IMAGE_TYPE_JPG: u8 = 3;
+
+/// 1 TeX pt = 65536 sp; 1 pt = 12700 EMU.
+const MAX_WIDTH_EMU_SINGLE_COL: i64 = 5_852_160; // 6.4 in full-page width
+const MAX_WIDTH_EMU_TWO_COL: i64 = 2_880_000; // ~3.15 in column width in 2-col layout
+const DEFAULT_WIDTH_EMU: i64 = 4_572_000; // 5.0 in fallback
+
+/// Returns true if a TeX image's requested width exceeds a single column of a
+/// two-column academic page (> 280pt ≈ 3.89 in), indicating a `figure*` / teaser.
+pub fn is_full_width_image(img: &CapturedImage) -> bool {
+    img.width_sp > 280 * 65_536
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaFormat {
+    Png,
+    Jpeg,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreparedMedia {
+    pub format: MediaFormat,
+    pub bytes: Vec<u8>,
+    pub width_emu: i64,
+    pub height_emu: i64,
+}
+
+/// Extensible trait for PDF-to-PNG rasterization (defaults to pure-Rust `HayroRasterizer`).
+pub trait PdfRasterizer {
+    fn rasterize_page(&self, pdf_bytes: Vec<u8>, page_1based: usize, dpi: f32) -> Option<(Vec<u8>, u32, u32)>;
+}
+
+/// Pure-Rust PDF rasterizer backed by `hayro`.
+pub struct HayroRasterizer;
+
+impl PdfRasterizer for HayroRasterizer {
+    fn rasterize_page(&self, pdf_bytes: Vec<u8>, page_1based: usize, dpi: f32) -> Option<(Vec<u8>, u32, u32)> {
+        let data = Arc::new(pdf_bytes);
+        let pdf = hayro::hayro_syntax::Pdf::new(data).ok()?;
+        let page_idx = page_1based.saturating_sub(1);
+        let pages = pdf.pages();
+        let page = pages.get(page_idx)?;
+
+        let scale = (dpi / 72.0).clamp(1.0, 4.5);
+        let cache = hayro::RenderCache::new();
+        let interpreter_settings = hayro::hayro_interpret::InterpreterSettings::default();
+        let render_settings = hayro::RenderSettings::default();
+        let pixmap_settings = hayro::PixmapSettings {
+            x_scale: scale,
+            y_scale: scale,
+            bg_color: hayro::vello_cpu::color::palette::css::WHITE,
+        };
+
+        let pixmap = hayro::render(
+            page,
+            &cache,
+            &interpreter_settings,
+            &render_settings,
+            &pixmap_settings,
+        );
+        let width = pixmap.width() as u32;
+        let height = pixmap.height() as u32;
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let png_bytes = pixmap.into_png().ok()?;
+        Some((png_bytes, width, height))
+    }
+}
+
+/// Loads (or rasterizes via `hayro`) an image captured from `pdfTeX` and computes
+/// its display bounding box in OOXML EMUs.
+pub fn prepare_media(
+    img: &CapturedImage,
+    enable_pdf_raster: bool,
+    two_column: bool,
+) -> Option<PreparedMedia> {
+    let path = Path::new(&img.path);
+    let raw = fs::read(path).ok()?;
+
+    let (format, bytes, px_w, px_h) = match detect_format(img.img_type, &raw, path) {
+        Some(DetectedKind::Png) => {
+            let (w, h) = parse_png_dimensions(&raw).unwrap_or((800, 600));
+            (MediaFormat::Png, raw, w, h)
+        }
+        Some(DetectedKind::Jpeg) => {
+            let (w, h) = parse_jpeg_dimensions(&raw).unwrap_or((800, 600));
+            (MediaFormat::Jpeg, raw, w, h)
+        }
+        Some(DetectedKind::Pdf) => {
+            if !enable_pdf_raster {
+                return None;
+            }
+            let rasterizer = HayroRasterizer;
+            let (png_bytes, w, h) = rasterizer.rasterize_page(raw, img.page_num.max(1) as usize, 240.0)?;
+            (MediaFormat::Png, png_bytes, w, h)
+        }
+        None => return None,
+    };
+
+    let max_w = if two_column {
+        MAX_WIDTH_EMU_TWO_COL
+    } else {
+        MAX_WIDTH_EMU_SINGLE_COL
+    };
+    let (width_emu, height_emu) = compute_emu_extent(img.width_sp, img.height_sp, px_w, px_h, max_w);
+    Some(PreparedMedia {
+        format,
+        bytes,
+        width_emu,
+        height_emu,
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DetectedKind {
+    Png,
+    Jpeg,
+    Pdf,
+}
+
+fn detect_format(img_type: u8, bytes: &[u8], path: &Path) -> Option<DetectedKind> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some(DetectedKind::Png);
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        return Some(DetectedKind::Jpeg);
+    }
+    if bytes.starts_with(b"%PDF-") {
+        return Some(DetectedKind::Pdf);
+    }
+    match img_type {
+        IMAGE_TYPE_PNG => Some(DetectedKind::Png),
+        IMAGE_TYPE_JPG => Some(DetectedKind::Jpeg),
+        IMAGE_TYPE_PDF => Some(DetectedKind::Pdf),
+        _ => match path.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("png") => Some(DetectedKind::Png),
+            Some("jpg" | "jpeg") => Some(DetectedKind::Jpeg),
+            Some("pdf") => Some(DetectedKind::Pdf),
+            _ => None,
+        },
+    }
+}
+
+fn compute_emu_extent(
+    width_sp: i32,
+    height_sp: i32,
+    px_w: u32,
+    px_h: u32,
+    max_width_emu: i64,
+) -> (i64, i64) {
+    let mut cx = if width_sp > 0 {
+        ((width_sp as i64) * 12_700) / 65_536
+    } else {
+        (px_w as i64) * 9_525 // 96 DPI fallback
+    };
+    let mut cy = if height_sp > 0 {
+        ((height_sp as i64) * 12_700) / 65_536
+    } else if px_w > 0 && px_h > 0 {
+        (cx * (px_h as i64)) / (px_w as i64)
+    } else {
+        (cx * 3) / 4
+    };
+
+    if cx <= 0 {
+        cx = DEFAULT_WIDTH_EMU.min(max_width_emu);
+    }
+    if cy <= 0 {
+        cy = (cx * (px_h.max(1) as i64)) / (px_w.max(1) as i64);
+    }
+
+    if cx > max_width_emu {
+        cy = (cy * max_width_emu) / cx;
+        cx = max_width_emu;
+    }
+    (cx.max(91_440), cy.max(91_440))
+}
+
+fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if w > 0 && h > 0 { Some((w, h)) } else { None }
+}
+
+fn parse_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2usize;
+    while i + 9 < bytes.len() {
+        if bytes[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        while i < bytes.len() && bytes[i] == 0xFF {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let marker = bytes[i];
+        i += 1;
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if i + 2 > bytes.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+        if seg_len < 2 || i + seg_len > bytes.len() {
+            break;
+        }
+        // SOF0..SOF3, SOF5..SOF7, SOF9..SOF11, SOF13..SOF15
+        let is_sof = matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        );
+        if is_sof && seg_len >= 7 {
+            let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+            let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+            if w > 0 && h > 0 {
+                return Some((w, h));
+            }
+        }
+        i += seg_len;
+    }
+    None
+}

@@ -10,3 +10,4 @@ crate-type = ["rlib", "staticlib"]
 
 [dependencies]
 hjfy-cjk-core = { path = "../hjfy-cjk-core" }
+hjfy-docx = { path = "../hjfy-docx" }

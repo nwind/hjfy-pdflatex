@@ -526,6 +526,232 @@ pub extern "C" fn hjfy_prose_dump_flush() {
     hjfy_cjk_core::prose_dump::flush_prose_dump();
 }
 
+// ---------------------------------------------------------------------------
+// 8. Structured DOCX semantic IR capture FFI
+// ---------------------------------------------------------------------------
+
+unsafe fn slice_str_or_empty<'a>(ptr: *const c_char, len: usize) -> &'a str {
+    if ptr.is_null() || len == 0 {
+        return "";
+    }
+    let bytes = unsafe { slice::from_raw_parts(ptr as *const u8, len) };
+    std::str::from_utf8(bytes).unwrap_or("")
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hjfy_docx_enabled() -> c_int {
+    if hjfy_docx::is_docx_enabled() { 1 } else { 0 }
+}
+
+/// # Safety
+/// Non-null string pointers must be valid for their corresponding lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hjfy_docx_begin_par(
+    env_name: *const c_char,
+    env_len: usize,
+    macro_chain: *const c_char,
+    chain_len: usize,
+    font_size_sp: i32,
+    list_depth: u8,
+    is_restricted_cell: u8,
+) -> u32 {
+    let env = unsafe { slice_str_or_empty(env_name, env_len) };
+    let chain = unsafe { slice_str_or_empty(macro_chain, chain_len) };
+    hjfy_docx::collector::begin_par(env, chain, font_size_sp, list_depth, is_restricted_cell != 0)
+}
+
+/// # Safety
+/// String pointers may be null or valid NUL-terminated C strings.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn hjfy_docx_par_push_char(
+    par_id: u32,
+    cp: u32,
+    is_cjk: u8,
+    tex_font_name: *const c_char,
+    nfss_fam: *const c_char,
+    nfss_ser: *const c_char,
+    nfss_shp: *const c_char,
+    font_size_sp: i32,
+) {
+    let tfn = unsafe { c_str_or_empty(tex_font_name) };
+    let fam = unsafe { c_str_or_empty(nfss_fam) };
+    let ser = unsafe { c_str_or_empty(nfss_ser) };
+    let shp = unsafe { c_str_or_empty(nfss_shp) };
+    hjfy_docx::collector::par_push_char(par_id, cp, is_cjk != 0, tfn, fam, ser, shp, font_size_sp);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hjfy_docx_par_push_space(par_id: u32) {
+    hjfy_docx::collector::par_push_space(par_id);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hjfy_docx_par_push_math_ref(par_id: u32, math_id: u32, is_display: u8) {
+    hjfy_docx::collector::par_push_math_ref(par_id, math_id, is_display != 0);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hjfy_docx_par_push_image_ref(par_id: u32, image_id: u32) {
+    hjfy_docx::collector::par_push_image_ref(par_id, image_id);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hjfy_docx_par_push_footnote_ref(par_id: u32, footnote_id: u32) {
+    hjfy_docx::collector::par_push_footnote_ref(par_id, footnote_id);
+}
+
+/// # Safety
+/// `target` must be valid for `target_len` bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hjfy_docx_par_push_link_start(
+    par_id: u32,
+    target: *const c_char,
+    target_len: usize,
+    is_external: u8,
+) {
+    let t = unsafe { slice_str_or_empty(target, target_len) };
+    hjfy_docx::collector::par_push_link_start(par_id, t, is_external != 0);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hjfy_docx_par_push_link_end(par_id: u32) {
+    hjfy_docx::collector::par_push_link_end(par_id);
+}
+
+/// # Safety
+/// `name` must be valid for `name_len` bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hjfy_docx_par_push_dest(
+    par_id: u32,
+    name: *const c_char,
+    name_len: usize,
+) {
+    let n = unsafe { slice_str_or_empty(name, name_len) };
+    hjfy_docx::collector::par_push_dest(par_id, n);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hjfy_docx_end_par(par_id: u32) {
+    hjfy_docx::collector::end_par(par_id);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hjfy_docx_math_begin(is_display: u8) -> u32 {
+    hjfy_docx::collector::math_begin(is_display != 0)
+}
+
+/// # Safety
+/// `str_val` must be valid for `str_len` bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hjfy_docx_math_push_op(
+    math_id: u32,
+    tag: u8,
+    a: u32,
+    b: u32,
+    str_val: *const c_char,
+    str_len: usize,
+) {
+    let s = unsafe { slice_str_or_empty(str_val, str_len) };
+    hjfy_docx::collector::math_push_op(math_id, tag, a, b, s);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hjfy_docx_math_end(math_id: u32) {
+    hjfy_docx::collector::math_end(math_id);
+}
+
+/// # Safety
+/// `env_name` must be valid for `env_len` bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hjfy_docx_table_begin(
+    env_name: *const c_char,
+    env_len: usize,
+    is_math_align: u8,
+) -> u32 {
+    let env = unsafe { slice_str_or_empty(env_name, env_len) };
+    hjfy_docx::collector::table_begin(env, is_math_align != 0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hjfy_docx_table_rule(tbl_id: u32, height_sp: i32) {
+    hjfy_docx::collector::table_rule(tbl_id, height_sp);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hjfy_docx_table_row_begin(tbl_id: u32) {
+    hjfy_docx::collector::table_row_begin(tbl_id);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hjfy_docx_table_cell_begin(tbl_id: u32, colspan: u16, align: u8) {
+    hjfy_docx::collector::table_cell_begin(tbl_id, colspan, align);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hjfy_docx_table_cell_add_block(tbl_id: u32, anchor_kind: u8, handle_id: u32) {
+    hjfy_docx::collector::table_cell_add_block(tbl_id, anchor_kind, handle_id);
+}
+
+/// # Safety
+/// `path` must be valid for `path_len` bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hjfy_docx_register_image(
+    path: *const c_char,
+    path_len: usize,
+    img_type: u8,
+    page_num: i32,
+    width_sp: i32,
+    height_sp: i32,
+) -> u32 {
+    let p = unsafe { slice_str_or_empty(path, path_len) };
+    hjfy_docx::collector::register_image(p, img_type, page_num, width_sp, height_sp)
+}
+
+/// # Safety
+/// `par_ids` must be valid for `count` `u32` elements when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hjfy_docx_register_footnote(par_ids: *const u32, count: usize) -> u32 {
+    if par_ids.is_null() || count == 0 {
+        return 0;
+    }
+    let slice = unsafe { slice::from_raw_parts(par_ids, count) };
+    hjfy_docx::collector::register_footnote(slice.to_vec())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hjfy_docx_shipout_commit_anchor(anchor_kind: u8, handle_id: u32) {
+    hjfy_docx::collector::shipout_commit_anchor(anchor_kind, handle_id);
+}
+
+/// # Safety
+/// `name` must be valid for `name_len` bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hjfy_docx_shipout_push_dest(name: *const c_char, name_len: usize) {
+    let n = unsafe { slice_str_or_empty(name, name_len) };
+    hjfy_docx::collector::shipout_push_dest(n);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hjfy_docx_set_two_column(is_two_column: u8) {
+    hjfy_docx::collector::set_two_column(is_two_column != 0);
+}
+
+/// # Safety
+/// `path` must be valid for `path_len` bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hjfy_docx_notify_pdf_output(path: *const c_char, path_len: usize) {
+    let p = unsafe { slice_str_or_empty(path, path_len) };
+    hjfy_docx::collector::notify_pdf_output_path(p);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hjfy_docx_finalize() {
+    if let Err(err) = hjfy_docx::finalize_docx() {
+        eprintln!("[hjfy-pdflatex] error: failed to write docx: {err}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

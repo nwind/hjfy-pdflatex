@@ -635,6 +635,7 @@ error ( void )
 #ifdef HJFY_CJK
       hjfy_prose_trace_flush () ;
       hjfy_prose_dump_flush () ;
+      hjfy_docx_finalize () ;
 #endif
       fflush ( stdout ) ;
       readyalready = 0 ;
@@ -4819,6 +4820,9 @@ zflushnodelist ( halfword p )
 	  case HJFY_CJK_WHATSIT_SUBTYPE :
 	    freenode ( p , HJFY_CJK_NODE_SIZE ) ;
 	    break ;
+	  case HJFY_DOCX_ANCHOR_SUBTYPE :
+	    freenode ( p , HJFY_DOCX_ANCHOR_SIZE ) ;
+	    break ;
 	  case 43 : 
 	    {
 	      freenode ( p , 2 ) ;
@@ -5162,6 +5166,12 @@ zcopynodelist ( halfword p )
 	{
 	  r = getnode ( HJFY_CJK_NODE_SIZE ) ;
 	  words = HJFY_CJK_NODE_SIZE ;
+	}
+	break ;
+      case HJFY_DOCX_ANCHOR_SUBTYPE :
+	{
+	  r = getnode ( HJFY_DOCX_ANCHOR_SIZE ) ;
+	  words = HJFY_DOCX_ANCHOR_SIZE ;
 	}
 	break ;
       case 43 : 
@@ -17438,7 +17448,9 @@ zoutwhat ( halfword p )
   smallnumber j  ;
   unsigned char oldsetting  ;
   switch ( mem [p ].hh.b1 ) 
-  {case 0 : 
+  {case HJFY_DOCX_ANCHOR_SUBTYPE :
+    break ;
+  case 0 : 
   case 1 : 
   case 2 : 
     if ( ! doingleaders ) 
@@ -24294,6 +24306,8 @@ pdfhlistout ( void )
 	  curv = baseline ;
 	}
 	break ;
+      case HJFY_DOCX_ANCHOR_SUBTYPE :
+	break ;
 	default: 
 	outwhat ( p ) ;
 	break ;
@@ -24750,6 +24764,8 @@ pdfvlistout ( void )
 	case 49 : 
 	  genrunninglink = true ;
 	  break ;
+	case HJFY_DOCX_ANCHOR_SUBTYPE :
+	  break ;
 	  default: 
 	  outwhat ( p ) ;
 	  break ;
@@ -25056,6 +25072,8 @@ zpdfshipout ( halfword p , boolean shippingpage )
   pdfimageprocset = 0 ;
   memset ( hjfy_cjk_face_used_on_page , 0 , sizeof ( hjfy_cjk_face_used_on_page ) ) ;
   hjfy_cjk_any_used_on_page = 0 ;
+  if ( shippingpage )
+    hjfy_docx_on_shipout ( p ) ;
   if ( ! shippingpage ) 
   {
     pdfxformwidth = mem [p + 1 ].cint ;
@@ -29546,6 +29564,9 @@ finalign ( void )
     } while ( ! ( q == -268435455L ) ) ;
   } 
   packbeginline = 0 ;
+#ifdef HJFY_CJK
+  uint32_t hjfy_tbl_id = hjfy_docx_capture_halign () ;
+#endif
   q = mem [curlist .headfield ].hh .v.RH ;
   s = curlist .headfield ;
   while ( q != -268435455L ) {
@@ -29710,6 +29731,15 @@ finalign ( void )
   flushnodelist ( p ) ;
   popalignment () ;
   auxsave = curlist .auxfield ;
+#ifdef HJFY_CJK
+  if ( hjfy_tbl_id != 0 )
+  {
+    hjfy_docx_prepend_anchor ( curlist .headfield , HJFY_DOCX_ANCHOR_TABLE_START , hjfy_tbl_id ) ;
+    hjfy_docx_append_anchor_to_list ( curlist .headfield , HJFY_DOCX_ANCHOR_TABLE_END , hjfy_tbl_id ) ;
+    while ( mem [curlist .tailfield ].hh .v.RH != -268435455L )
+      curlist .tailfield = mem [curlist .tailfield ].hh .v.RH ;
+  }
+#endif
   p = mem [curlist .headfield ].hh .v.RH ;
   q = curlist .tailfield ;
   popnest () ;
@@ -34030,7 +34060,12 @@ endgraf ( void )
 #endif
     if ( curlist .headfield == curlist .tailfield ) 
     popnest () ;
-    else linebreak ( false ) ;
+    else {
+#ifdef HJFY_CJK
+      hjfy_docx_capture_current_par () ;
+#endif
+      linebreak ( false ) ;
+    }
     if ( curlist .eTeXauxfield != -268435455L ) 
     {
       flushlist ( curlist .eTeXauxfield ) ;
@@ -34842,6 +34877,12 @@ zjustcopy ( halfword p , halfword h , halfword t )
 	  words = HJFY_CJK_NODE_SIZE ;
 	}
 	break ;
+      case HJFY_DOCX_ANCHOR_SUBTYPE :
+	{
+	  r = getnode ( HJFY_DOCX_ANCHOR_SIZE ) ;
+	  words = HJFY_DOCX_ANCHOR_SIZE ;
+	}
+	break ;
       case 43 : 
 	{
 	  r = getnode ( 2 ) ;
@@ -35104,6 +35145,9 @@ initmath ( void )
     } 
     else {
 	
+#ifdef HJFY_CJK
+      hjfy_docx_capture_current_par () ;
+#endif
       linebreak ( true ) ;
       if ( ( eTeXmode == 1 ) ) 
       {
@@ -36175,6 +36219,17 @@ aftermath ( void )
       0 ) ;
       curlist .tailfield = mem [curlist .tailfield ].hh .v.RH ;
     } 
+#ifdef HJFY_CJK
+    {
+      uint32_t hjfy_mid = hjfy_docx_capture_mlist ( p , 2 , 0 , -268435455L ) ;
+      if ( hjfy_mid != 0 )
+      {
+        halfword hjfy_ma = hjfy_docx_make_anchor_node ( HJFY_DOCX_ANCHOR_MATH , hjfy_mid ) ;
+        mem [curlist .tailfield ].hh .v.RH = hjfy_ma ;
+        curlist .tailfield = hjfy_ma ;
+      }
+    }
+#endif
     curmlist = p ;
     curstyle = 2 ;
     mlistpenalties = ( curlist .modefield > 0 ) ;
@@ -36214,6 +36269,9 @@ aftermath ( void )
 	backerror () ;
       } 
     } 
+#ifdef HJFY_CJK
+    uint32_t hjfy_disp_mid = hjfy_docx_capture_mlist ( p , 0 , 1 , a ) ;
+#endif
     curmlist = p ;
     curstyle = 0 ;
     mlistpenalties = false ;
@@ -36324,6 +36382,13 @@ aftermath ( void )
       } 
       b = hpack ( b , 0 , 1 ) ;
     } 
+#ifdef HJFY_CJK
+    if ( hjfy_disp_mid != 0 )
+    {
+      hjfy_docx_prepend_anchor ( b + 5 , HJFY_DOCX_ANCHOR_MATH , hjfy_disp_mid ) ;
+      hjfy_docx_append_anchor_to_list ( b + 5 , HJFY_DOCX_ANCHOR_DISPLAY_MATH_END , hjfy_disp_mid ) ;
+    }
+#endif
     appdisplay ( j , b , d ) ;
     if ( ( a != -268435455L ) && ( e == 0 ) && ! l ) 
     {
@@ -37601,6 +37666,9 @@ scanimage ( void )
   pdfmem [objtab [k ].int4 + 4 ]= readimage ( s , page , named , 
   colorspace , pagebox , eqtb [29351 ].cint , eqtb [29352 ].cint , eqtb [
   29355 ].cint ) ;
+#ifdef HJFY_CJK
+  hjfy_docx_record_scanned_image ( k , s , page , pdfmem [objtab [k ].int4 + 4 ] ) ;
+#endif
   if ( named != 0 ) 
   flushstr ( named ) ;
   flushstr ( s ) ;
@@ -41738,7 +41806,12 @@ closefilesandterminate ( void )
 	} 
 	libpdffinish () ;
 	if ( fixedpdfdraftmode == 0 ) 
-	bclose ( pdffile ) ;
+	{
+	  bclose ( pdffile ) ;
+#ifdef HJFY_CJK
+	  hjfy_docx_notify_pdf_file ( outputfilename ) ;
+#endif
+	}
 	else pdfwarning ( 0 , 1205 , true , true ) ;
       } 
       if ( logopened ) 
@@ -41883,6 +41956,9 @@ closefilesandterminate ( void )
     } 
   } 
   synctexterminate ( logopened ) ;
+#ifdef HJFY_CJK
+  hjfy_docx_finalize () ;
+#endif
   if ( logopened ) 
   {
     putc ('\n',  logfile );

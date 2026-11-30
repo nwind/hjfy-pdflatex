@@ -4,6 +4,8 @@
 //! Kpathsea locates the host TeX Live `texmf.cnf` and `pdflatex.fmt`, and
 //! invokes the patched `pdfTeX 1.40.29` engine.
 
+mod multipass;
+
 use std::env;
 use std::ffi::{CString, c_char, c_int};
 use std::path::{Path, PathBuf};
@@ -15,6 +17,11 @@ fn main() -> ExitCode {
     let raw_args: Vec<String> = env::args().collect();
 
     let mut cjk_cfg = CjkFontConfig::from_env_and_defaults();
+    let mut docx_out: Option<PathBuf> = None;
+    let mut docx_only = false;
+    let mut docx_no_raster = false;
+    let mut docx_single_col = false;
+    let mut no_multipass = false;
     let mut passthrough: Vec<String> = Vec::with_capacity(raw_args.len() + 2);
     let mut has_progname = false;
 
@@ -48,6 +55,16 @@ fn main() -> ExitCode {
             hjfy_cjk_core::prose_trace::enable_prose_trace(PathBuf::from(val));
         } else if let Some(val) = take_opt(&raw_args, &mut i, "--hjfy-dump-prose") {
             hjfy_cjk_core::prose_dump::enable_prose_dump(PathBuf::from(val));
+        } else if let Some(val) = take_opt(&raw_args, &mut i, "--hjfy-docx") {
+            docx_out = Some(PathBuf::from(val));
+        } else if arg == "--hjfy-docx-only" {
+            docx_only = true;
+        } else if arg == "--hjfy-docx-no-raster" {
+            docx_no_raster = true;
+        } else if arg == "--hjfy-docx-single-column" {
+            docx_single_col = true;
+        } else if arg == "--hjfy-no-multipass" {
+            no_multipass = true;
         } else {
             if arg.starts_with("-progname") || arg.starts_with("--progname") {
                 has_progname = true;
@@ -69,7 +86,7 @@ fn main() -> ExitCode {
         }
     }
 
-    // Enable prose tracing / dumping from environment if not already enabled via CLI flag.
+    // Enable prose tracing / dumping / docx export from environment if not set via CLI.
     if !hjfy_cjk_core::prose_trace::is_prose_trace_enabled()
         && let Ok(trace_path) = env::var("HJFY_TRACE_PROSE_OUT")
         && !trace_path.trim().is_empty()
@@ -81,6 +98,41 @@ fn main() -> ExitCode {
         && !dump_path.trim().is_empty()
     {
         hjfy_cjk_core::prose_dump::enable_prose_dump(PathBuf::from(dump_path));
+    }
+    if docx_out.is_none()
+        && let Ok(env_docx) = env::var("HJFY_DOCX_OUT")
+        && !env_docx.trim().is_empty()
+    {
+        docx_out = Some(PathBuf::from(env_docx));
+    }
+    if docx_out.is_none() && docx_only {
+        docx_out = derive_default_docx_path(&passthrough);
+    }
+
+    // In DOCX mode, automatically orchestrate multi-pass convergence and deterministic
+    // bibtex/biber invocation unless `--hjfy-no-multipass` or internal child pass.
+    let is_internal_child = env::var_os(multipass::INTERNAL_SINGLE_PASS_ENV).is_some();
+    if !is_internal_child
+        && !no_multipass
+        && let Some(ref out_path) = docx_out
+        && let Some(target) = multipass::resolve_job_target(&passthrough)
+    {
+        return multipass::run_multipass_docx(
+            &raw_args,
+            &target,
+            out_path,
+            docx_only,
+            docx_no_raster,
+            docx_single_col,
+        );
+    }
+
+    if let Some(out_path) = docx_out {
+        let mut cfg = hjfy_docx::DocxConfig::new(out_path);
+        cfg.docx_only = docx_only;
+        cfg.enable_pdf_raster = !docx_no_raster;
+        cfg.force_single_column = docx_single_col;
+        hjfy_docx::enable_docx(cfg);
     }
 
     // Ensure Kpathsea finds host TeX Live's texmf.cnf even when hjfy-pdflatex is
@@ -106,7 +158,46 @@ fn main() -> ExitCode {
     let status = unsafe { hjfy_pdftex_sys::hjfy_pdftex_main(argc, c_ptrs.as_mut_ptr()) };
     hjfy_cjk_core::prose_trace::flush_prose_trace();
     hjfy_cjk_core::prose_dump::flush_prose_dump();
+    if let Err(err) = hjfy_docx::finalize_docx() {
+        eprintln!("[hjfy-pdflatex] error: failed to write docx: {err}");
+    }
     ExitCode::from((status & 0xFF) as u8)
+}
+
+fn derive_default_docx_path(passthrough: &[String]) -> Option<PathBuf> {
+    let mut out_dir: Option<PathBuf> = None;
+    let mut jobname: Option<String> = None;
+    let mut input_tex: Option<String> = None;
+    let mut i = 1;
+    while i < passthrough.len() {
+        let a = &passthrough[i];
+        if let Some(v) = a.strip_prefix("-output-directory=").or_else(|| a.strip_prefix("--output-directory=")) {
+            out_dir = Some(PathBuf::from(v));
+        } else if (a == "-output-directory" || a == "--output-directory") && i + 1 < passthrough.len() {
+            i += 1;
+            out_dir = Some(PathBuf::from(&passthrough[i]));
+        } else if let Some(v) = a.strip_prefix("-jobname=").or_else(|| a.strip_prefix("--jobname=")) {
+            jobname = Some(v.to_owned());
+        } else if (a == "-jobname" || a == "--jobname") && i + 1 < passthrough.len() {
+            i += 1;
+            jobname = Some(passthrough[i].clone());
+        } else if !a.starts_with('-') && !a.starts_with('\\') {
+            input_tex = Some(a.clone());
+        }
+        i += 1;
+    }
+    let stem = jobname.or_else(|| {
+        input_tex.and_then(|s| {
+            Path::new(&s)
+                .file_stem()
+                .map(|st| st.to_string_lossy().into_owned())
+        })
+    })?;
+    let fname = format!("{stem}.docx");
+    Some(match out_dir {
+        Some(dir) => dir.join(fname),
+        None => PathBuf::from(fname),
+    })
 }
 
 fn take_opt(args: &[String], idx: &mut usize, name: &str) -> Option<String> {

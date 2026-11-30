@@ -1,0 +1,612 @@
+//! Maps TeX math font names + 8-bit character codes (`0..=255`) from `mlist`
+//! `math_char` nodes to Unicode math strings and OMML styling variants.
+
+/// OMML `<m:sty>` / `<m:scr>` styling hint for a math run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MathVariant {
+    /// Default OMML math italic for Latin letters, upright for digits/operators.
+    #[default]
+    Default,
+    /// Explicit upright roman (`\mathrm`, `\operatorname`, `\sin`, `\cos`).
+    Plain,
+    /// Explicit bold (`\mathbf`, `\bm`).
+    Bold,
+    /// Explicit italic (`\mathit`).
+    Italic,
+    /// Explicit bold-italic (`\boldsymbol`).
+    BoldItalic,
+    /// Blackboard bold (`\mathbb`, `msbm`).
+    DoubleStruck,
+    /// Calligraphic / Script (`\mathcal`, `cmsy` A-Z).
+    Script,
+    /// Fraktur (`\mathfrak`, `eufm`/`eufb`).
+    Fraktur,
+    /// Sans-serif (`\mathsf`).
+    SansSerif,
+    /// Monospace (`\mathtt`).
+    Monospace,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedMathChar {
+    pub text: String,
+    pub variant: MathVariant,
+}
+
+/// Decodes a TeX `(tex_font_name, char_code, fam)` tuple from a `math_char`
+/// field into a Unicode symbol + OMML variant.
+pub fn decode_math_char(tex_font_name: &str, code: u8, fam: u8) -> DecodedMathChar {
+    let lower = tex_font_name.to_ascii_lowercase();
+
+    // 1. Blackboard bold (AMS msbm)
+    if (lower.starts_with("msbm") || lower.contains("bbm") || lower.contains("dsrom"))
+        && let Some(s) = decode_msbm(code)
+    {
+        return DecodedMathChar {
+            text: s.to_owned(),
+            variant: MathVariant::DoubleStruck,
+        };
+    }
+
+    // 2. AMS extra symbols (msam)
+    if lower.starts_with("msam")
+        && let Some(s) = decode_msam(code)
+    {
+        return DecodedMathChar {
+            text: s.to_owned(),
+            variant: MathVariant::Plain,
+        };
+    }
+
+    // 3. Euler Fraktur (eufm / eufb)
+    if lower.starts_with("eufm") || lower.starts_with("eufb") {
+        let ch = char::from(code);
+        if ch.is_ascii_alphanumeric() {
+            return DecodedMathChar {
+                text: ch.to_string(),
+                variant: MathVariant::Fraktur,
+            };
+        }
+    }
+
+    // 4. Math extension font (OMX: cmex, lmex, txex, ntxex, mathex)
+    if lower.contains("ex")
+        && (lower.contains("cm")
+            || lower.contains("lm")
+            || lower.contains("tx")
+            || lower.contains("math")
+            || fam == 3)
+        && let Some(s) = decode_omx(code)
+    {
+        return DecodedMathChar {
+            text: s.to_owned(),
+            variant: MathVariant::Plain,
+        };
+    }
+
+    // 5. Math symbol font (OMS: cmsy, lmsy, txsy, ntxsy, cmbsy, zpsy)
+    if (lower.contains("sy") || lower.contains("zpsy") || fam == 2)
+        && let Some((s, var)) = decode_oms(code)
+    {
+        return DecodedMathChar {
+            text: s.to_owned(),
+            variant: var,
+        };
+    }
+
+    // 6. Math italic font (OML: cmmi, lmmi, txmi, ntxmi, cmmib, zpmi)
+    if lower.contains("mi") || lower.contains("zpmi") || fam == 1 {
+        let is_bold = lower.contains("mib") || lower.contains("bm");
+        if let Some((s, base_var)) = decode_oml(code) {
+            let var = if is_bold {
+                match base_var {
+                    MathVariant::Default | MathVariant::Italic => MathVariant::BoldItalic,
+                    _ => MathVariant::Bold,
+                }
+            } else {
+                base_var
+            };
+            return DecodedMathChar {
+                text: s.to_owned(),
+                variant: var,
+            };
+        }
+    }
+
+    // 7. Operator / Roman / Bold / Sans / Mono math fonts (fam 0 or explicit math alphabets)
+    let variant = if lower.contains("bx") || lower.contains("bf") || lower.contains("bold") {
+        MathVariant::Bold
+    } else if lower.contains("tt") || lower.contains("pcr") {
+        MathVariant::Monospace
+    } else if lower.contains("ss") || lower.contains("sf") || lower.contains("phv") {
+        MathVariant::SansSerif
+    } else if lower.contains("ti") || lower.contains("it") || lower.contains("sl") {
+        MathVariant::Italic
+    } else {
+        MathVariant::Plain
+    };
+
+    if let Some(s) = decode_ot1_math_op(code) {
+        return DecodedMathChar {
+            text: s.to_owned(),
+            variant,
+        };
+    }
+
+    // Printable ASCII fallback
+    if (0x20..=0x7E).contains(&code) {
+        return DecodedMathChar {
+            text: char::from(code).to_string(),
+            variant,
+        };
+    }
+
+    DecodedMathChar {
+        text: String::new(),
+        variant: MathVariant::Plain,
+    }
+}
+
+/// Decodes a TeX math delimiter `(fam, code)` into its Unicode delimiter character.
+pub fn decode_delimiter(tex_font_name: &str, code: u8, fam: u8) -> Option<String> {
+    if code == 0 && fam == 0 {
+        return None;
+    }
+    let decoded = decode_math_char(tex_font_name, code, fam);
+    if decoded.text.is_empty() {
+        None
+    } else {
+        Some(decoded.text)
+    }
+}
+
+/// Decodes an OT1/OML accent character from an `accent_noad` into a Unicode
+/// combining/spacing accent string suitable for `<m:accPr><m:chr m:val="..."/>`.
+pub fn decode_math_accent(tex_font_name: &str, code: u8, fam: u8) -> String {
+    let lower = tex_font_name.to_ascii_lowercase();
+    if lower.contains("mi") || fam == 1 {
+        if code == 0x7E {
+            return "\u{20D7}".to_owned(); // \vec -> combining right arrow above
+        }
+        if code == 0x7F {
+            return "\u{02D9}".to_owned();
+        }
+    }
+    match code {
+        0x12 => "\u{0300}".to_owned(), // \grave
+        0x13 => "\u{0301}".to_owned(), // \acute
+        0x14 => "\u{030C}".to_owned(), // \check
+        0x15 => "\u{0306}".to_owned(), // \breve
+        0x16 => "\u{0304}".to_owned(), // \bar
+        0x17 => "\u{030A}".to_owned(), // \mathring
+        0x5E => "\u{0302}".to_owned(), // \hat
+        0x5F => "\u{0307}".to_owned(), // \dot
+        0x7E => "\u{0303}".to_owned(), // \tilde
+        0x7F => "\u{0308}".to_owned(), // \ddot
+        _ => "\u{0302}".to_owned(),
+    }
+}
+
+fn decode_ot1_math_op(c: u8) -> Option<&'static str> {
+    let s = match c {
+        0x00 => "Γ",
+        0x01 => "Δ",
+        0x02 => "Θ",
+        0x03 => "Λ",
+        0x04 => "Ξ",
+        0x05 => "Π",
+        0x06 => "Σ",
+        0x07 => "Υ",
+        0x08 => "Φ",
+        0x09 => "Ψ",
+        0x0A => "Ω",
+        0x21 => "!",
+        0x28 => "(",
+        0x29 => ")",
+        0x2B => "+",
+        0x2C => ",",
+        0x2D => "-",
+        0x2E => ".",
+        0x2F => "/",
+        0x3A => ":",
+        0x3B => ";",
+        0x3D => "=",
+        0x3F => "?",
+        0x5B => "[",
+        0x5D => "]",
+        _ => return None,
+    };
+    Some(s)
+}
+
+/// OML encoding (`cmmi`, `lmmi`, `txmi`, `ntxmi`).
+fn decode_oml(c: u8) -> Option<(&'static str, MathVariant)> {
+    let (s, v) = match c {
+        0x00 => ("Γ", MathVariant::Italic),
+        0x01 => ("Δ", MathVariant::Italic),
+        0x02 => ("Θ", MathVariant::Italic),
+        0x03 => ("Λ", MathVariant::Italic),
+        0x04 => ("Ξ", MathVariant::Italic),
+        0x05 => ("Π", MathVariant::Italic),
+        0x06 => ("Σ", MathVariant::Italic),
+        0x07 => ("Υ", MathVariant::Italic),
+        0x08 => ("Φ", MathVariant::Italic),
+        0x09 => ("Ψ", MathVariant::Italic),
+        0x0A => ("Ω", MathVariant::Italic),
+        0x0B => ("α", MathVariant::Default),
+        0x0C => ("β", MathVariant::Default),
+        0x0D => ("γ", MathVariant::Default),
+        0x0E => ("δ", MathVariant::Default),
+        0x0F => ("ϵ", MathVariant::Default),
+        0x10 => ("ζ", MathVariant::Default),
+        0x11 => ("η", MathVariant::Default),
+        0x12 => ("θ", MathVariant::Default),
+        0x13 => ("ι", MathVariant::Default),
+        0x14 => ("κ", MathVariant::Default),
+        0x15 => ("λ", MathVariant::Default),
+        0x16 => ("μ", MathVariant::Default),
+        0x17 => ("ν", MathVariant::Default),
+        0x18 => ("ξ", MathVariant::Default),
+        0x19 => ("π", MathVariant::Default),
+        0x1A => ("ρ", MathVariant::Default),
+        0x1B => ("σ", MathVariant::Default),
+        0x1C => ("τ", MathVariant::Default),
+        0x1D => ("υ", MathVariant::Default),
+        0x1E => ("ϕ", MathVariant::Default),
+        0x1F => ("χ", MathVariant::Default),
+        0x20 => ("ψ", MathVariant::Default),
+        0x21 => ("ω", MathVariant::Default),
+        0x22 => ("ε", MathVariant::Default),
+        0x23 => ("ϑ", MathVariant::Default),
+        0x24 => ("ϖ", MathVariant::Default),
+        0x25 => ("ϱ", MathVariant::Default),
+        0x26 => ("ς", MathVariant::Default),
+        0x27 => ("φ", MathVariant::Default),
+        0x28 => ("↼", MathVariant::Plain),
+        0x29 => ("↽", MathVariant::Plain),
+        0x2A => ("⇀", MathVariant::Plain),
+        0x2B => ("⇁", MathVariant::Plain),
+        0x2C => ("↩", MathVariant::Plain),
+        0x2D => ("↪", MathVariant::Plain),
+        0x2E => ("▹", MathVariant::Plain),
+        0x2F => ("◃", MathVariant::Plain),
+        0x3A => (".", MathVariant::Plain),
+        0x3B => (",", MathVariant::Plain),
+        0x3C => ("<", MathVariant::Plain),
+        0x3D => ("/", MathVariant::Plain),
+        0x3E => (">", MathVariant::Plain),
+        0x3F => ("⋆", MathVariant::Plain),
+        0x40 => ("∂", MathVariant::Plain),
+        0x5B => ("♭", MathVariant::Plain),
+        0x5C => ("♮", MathVariant::Plain),
+        0x5D => ("♯", MathVariant::Plain),
+        0x5E => ("⌣", MathVariant::Plain),
+        0x5F => ("⌢", MathVariant::Plain),
+        0x60 => ("ℓ", MathVariant::Default),
+        0x7B => ("ı", MathVariant::Default),
+        0x7C => ("ȷ", MathVariant::Default),
+        0x7D => ("℘", MathVariant::Plain),
+        0x7E => ("→", MathVariant::Plain),
+        b'A'..=b'Z' | b'a'..=b'z' => {
+            return Some((ascii_letter(c), MathVariant::Default));
+        }
+        b'0'..=b'9' => {
+            return Some((ascii_digit(c), MathVariant::Plain));
+        }
+        _ => return None,
+    };
+    Some((s, v))
+}
+
+/// OMS encoding (`cmsy`, `lmsy`, `txsy`, `ntxsy`).
+fn decode_oms(c: u8) -> Option<(&'static str, MathVariant)> {
+    if c.is_ascii_uppercase() {
+        return Some((ascii_letter(c), MathVariant::Script));
+    }
+    let s = match c {
+        0x00 => "−",
+        0x01 => "⋅",
+        0x02 => "×",
+        0x03 => "∗",
+        0x04 => "÷",
+        0x05 => "⋄",
+        0x06 => "±",
+        0x07 => "∓",
+        0x08 => "⊕",
+        0x09 => "⊖",
+        0x0A => "⊗",
+        0x0B => "⊘",
+        0x0C => "⊙",
+        0x0D => "○",
+        0x0E => "∘",
+        0x0F => "•",
+        0x10 => "≍",
+        0x11 => "≡",
+        0x12 => "⊆",
+        0x13 => "⊇",
+        0x14 => "≤",
+        0x15 => "≥",
+        0x16 => "≼",
+        0x17 => "≽",
+        0x18 => "∼",
+        0x19 => "≈",
+        0x1A => "⊂",
+        0x1B => "⊃",
+        0x1C => "≪",
+        0x1D => "≫",
+        0x1E => "≺",
+        0x1F => "≻",
+        0x20 => "←",
+        0x21 => "→",
+        0x22 => "↑",
+        0x23 => "↓",
+        0x24 => "↔",
+        0x25 => "↗",
+        0x26 => "↘",
+        0x27 => "≃",
+        0x28 => "⇐",
+        0x29 => "⇒",
+        0x2A => "⇑",
+        0x2B => "⇓",
+        0x2C => "⇔",
+        0x2D => "↖",
+        0x2E => "↙",
+        0x2F => "∝",
+        0x30 => "′",
+        0x31 => "∞",
+        0x32 => "∈",
+        0x33 => "∋",
+        0x34 => "△",
+        0x35 => "▽",
+        0x36 => "̸",
+        0x38 => "∀",
+        0x39 => "∃",
+        0x3A => "¬",
+        0x3B => "∅",
+        0x3C => "ℜ",
+        0x3D => "ℑ",
+        0x3E => "⊤",
+        0x3F => "⊥",
+        0x40 => "ℵ",
+        0x5B => "∪",
+        0x5C => "∩",
+        0x5D => "⊎",
+        0x5E => "∧",
+        0x5F => "∨",
+        0x60 => "⊢",
+        0x61 => "⊣",
+        0x62 => "⌊",
+        0x63 => "⌋",
+        0x64 => "⌈",
+        0x65 => "⌉",
+        0x66 => "{",
+        0x67 => "}",
+        0x68 => "⟨",
+        0x69 => "⟩",
+        0x6A => "|",
+        0x6B => "‖",
+        0x6C => "↕",
+        0x6D => "⇕",
+        0x6E => "∖",
+        0x6F => "≀",
+        0x70 => "√",
+        0x71 => "∐",
+        0x72 => "∇",
+        0x73 => "∫",
+        0x74 => "⊔",
+        0x75 => "⊓",
+        0x76 => "⊑",
+        0x77 => "⊒",
+        0x78 => "§",
+        0x79 => "†",
+        0x7A => "‡",
+        0x7B => "¶",
+        0x7C => "♣",
+        0x7D => "♢",
+        0x7E => "♡",
+        0x7F => "♠",
+        _ => return None,
+    };
+    Some((s, MathVariant::Plain))
+}
+
+/// OMX encoding (`cmex`, `lmex`, `txex`).
+fn decode_omx(c: u8) -> Option<&'static str> {
+    let s = match c {
+        0x00 | 0x10 | 0x12 | 0x20 | 0x30 => "(",
+        0x01 | 0x11 | 0x13 | 0x21 | 0x31 => ")",
+        0x02 | 0x14 | 0x22 | 0x32 => "[",
+        0x03 | 0x15 | 0x23 | 0x33 => "]",
+        0x04 | 0x16 | 0x24 | 0x34 => "⌊",
+        0x05 | 0x17 | 0x25 | 0x35 => "⌋",
+        0x06 | 0x18 | 0x26 | 0x36 => "⌈",
+        0x07 | 0x19 | 0x27 | 0x37 => "⌉",
+        0x08 | 0x1A | 0x28 | 0x38 => "{",
+        0x09 | 0x1B | 0x29 | 0x39 => "}",
+        0x0A | 0x1C | 0x2A | 0x3A => "⟨",
+        0x0B | 0x1D | 0x2B | 0x3B => "⟩",
+        0x0C | 0x3C => "|",
+        0x0D | 0x3D => "‖",
+        0x0E | 0x1E | 0x2C => "/",
+        0x0F | 0x1F | 0x2D => "∖",
+        0x46 | 0x47 => "⊔",
+        0x48 | 0x49 => "∮",
+        0x4A | 0x4B => "⨀",
+        0x4C | 0x4D => "⨁",
+        0x4E | 0x4F => "⨂",
+        0x50 | 0x58 => "∑",
+        0x51 | 0x59 => "∏",
+        0x52 | 0x5A => "∫",
+        0x53 | 0x5B => "⋃",
+        0x54 | 0x5C => "⋂",
+        0x55 | 0x5D => "⨄",
+        0x56 | 0x5E => "⋀",
+        0x57 | 0x5F => "⋁",
+        0x60 | 0x61 => "∐",
+        0x70..=0x74 => "√",
+        _ => return None,
+    };
+    Some(s)
+}
+
+fn decode_msam(c: u8) -> Option<&'static str> {
+    let s = match c {
+        0x00 => "⊡",
+        0x01 => "⊞",
+        0x02 => "⊠",
+        0x03 => "□",
+        0x04 => "■",
+        0x05 => "⋅",
+        0x06 => "♢",
+        0x07 => "♦",
+        0x08 => "↻",
+        0x09 => "↺",
+        0x0E => "⊴",
+        0x0F => "⊵",
+        0x10 => "≜",
+        0x12 => "⇄",
+        0x13 => "⇆",
+        0x14 => "⇚",
+        0x15 => "⇛",
+        0x1A => "↞",
+        0x1B => "↠",
+        0x1C => "⇆",
+        0x1D => "⇄",
+        0x20 => "⇝",
+        0x21 => "↭",
+        0x24 => "≲",
+        0x25 => "≲",
+        0x26 => "≳",
+        0x27 => "≳",
+        0x28 => "≶",
+        0x29 => "≷",
+        0x2A => "⋚",
+        0x2B => "⋛",
+        0x2C => "≑",
+        0x2D => "≒",
+        0x2E => "≓",
+        0x2F => "≔",
+        0x36 => "⩽",
+        0x37 => "⩽",
+        0x3E => "⩾",
+        0x3F => "⩾",
+        0x48 => "△",
+        0x49 => "▽",
+        0x4A => "◁",
+        0x4B => "▷",
+        0x4C => "◀",
+        0x4D => "▶",
+        0x4E => "▲",
+        0x4F => "▼",
+        0x50 => "∴",
+        0x51 => "∵",
+        0x58 => "✓",
+        0x5C => "∠",
+        0x5D => "∡",
+        0x5E => "∢",
+        0x60 => "∝",
+        0x61 => "∼",
+        0x62 => "≈",
+        0x70 => "⌜",
+        0x71 => "⌝",
+        0x78 => "⌞",
+        0x79 => "⌟",
+        _ => return None,
+    };
+    Some(s)
+}
+
+fn decode_msbm(c: u8) -> Option<&'static str> {
+    if c.is_ascii_uppercase() {
+        return Some(ascii_letter(c));
+    }
+    let s = match c {
+        0x00 => "≰",
+        0x01 => "≱",
+        0x02 => "≰",
+        0x03 => "≱",
+        0x04 => "≮",
+        0x05 => "≯",
+        0x06 => "⊀",
+        0x07 => "⊁",
+        0x0A => "≨",
+        0x0B => "≩",
+        0x0C => "⊊",
+        0x0D => "⊋",
+        0x20 => "⊈",
+        0x21 => "⊉",
+        0x22 => "⊈",
+        0x23 => "⊉",
+        0x26 => "⊊",
+        0x27 => "⊋",
+        0x28 => "⊊",
+        0x29 => "⊋",
+        0x2E => "≁",
+        0x2F => "≇",
+        0x30 => "∤",
+        0x31 => "∦",
+        0x32 => "⊬",
+        0x33 => "⊭",
+        0x36 => "⋪",
+        0x37 => "⋫",
+        0x38 => "↚",
+        0x39 => "↛",
+        0x3A => "⇍",
+        0x3B => "⇏",
+        0x3C => "⇎",
+        0x3D => "↮",
+        0x3F => "∅",
+        0x40 => "∄",
+        0x6B => "k",
+        0x7C => "⋉",
+        0x7D => "⋊",
+        0x7E => "∖",
+        _ => return None,
+    };
+    Some(s)
+}
+
+fn ascii_letter(c: u8) -> &'static str {
+    const UPPER: [&str; 26] = [
+        "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R",
+        "S", "T", "U", "V", "W", "X", "Y", "Z",
+    ];
+    const LOWER: [&str; 26] = [
+        "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r",
+        "s", "t", "u", "v", "w", "x", "y", "z",
+    ];
+    if c.is_ascii_uppercase() {
+        UPPER[(c - b'A') as usize]
+    } else if c.is_ascii_lowercase() {
+        LOWER[(c - b'a') as usize]
+    } else {
+        ""
+    }
+}
+
+fn ascii_digit(c: u8) -> &'static str {
+    const DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+    if c.is_ascii_digit() {
+        DIGITS[(c - b'0') as usize]
+    } else {
+        ""
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_common_math_fonts() {
+        let alpha = decode_math_char("cmmi10", 0x0B, 1);
+        assert_eq!(alpha.text, "α");
+        let sum = decode_math_char("cmex10", 0x50, 3);
+        assert_eq!(sum.text, "∑");
+        let real = decode_math_char("msbm10", b'R', 4);
+        assert_eq!(real.text, "R");
+        assert_eq!(real.variant, MathVariant::DoubleStruck);
+        let pm = decode_math_char("cmsy10", 0x06, 2);
+        assert_eq!(pm.text, "±");
+    }
+}

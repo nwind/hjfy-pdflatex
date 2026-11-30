@@ -1,0 +1,1252 @@
+//! OOXML (`.docx`) ZIP packager.
+//!
+//! Emits a standards-compliant ECMA-376 package (`[Content_Types].xml`,
+//! `_rels/.rels`, `word/document.xml`, `word/_rels/document.xml.rels`,
+//! `word/styles.xml`, `word/numbering.xml`, `word/settings.xml`,
+//! optional `word/footnotes.xml`, and `word/media/*`).
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::Path;
+
+use zip::CompressionMethod;
+use zip::write::SimpleFileOptions;
+
+use crate::ir::{
+    ANCHOR_IMAGE, ANCHOR_MATH, ANCHOR_PAR, ANCHOR_TABLE_START, BlockRole, CapturedFootnote,
+    CapturedImage, CapturedParagraph, CapturedTable, CellAlign, CommittedBlock, HandleId,
+    InlineNode, LinkTarget, RunStyle,
+};
+use crate::math_noad::CapturedMath;
+use crate::media::{MediaFormat, PreparedMedia, is_full_width_image, prepare_media};
+use crate::omml::{
+    emit_display_omml_paragraph, emit_eqarr_paragraph, emit_inline_omml, push_xml_escaped,
+};
+use crate::styles::{numbering_xml, settings_xml, styles_xml};
+
+#[derive(Debug, thiserror::Error)]
+pub enum DocxError {
+    #[error("I/O error writing docx: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("ZIP packaging error: {0}")]
+    Zip(#[from] zip::result::ZipError),
+}
+
+/// Complete frozen document snapshot handed to `write_docx`.
+pub struct DocumentArena {
+    pub paragraphs: HashMap<HandleId, CapturedParagraph>,
+    pub maths: HashMap<HandleId, CapturedMath>,
+    pub tables: HashMap<HandleId, CapturedTable>,
+    pub images: HashMap<HandleId, CapturedImage>,
+    pub footnotes: HashMap<HandleId, CapturedFootnote>,
+    pub committed: Vec<CommittedBlock>,
+    pub enable_pdf_raster: bool,
+    pub two_column: bool,
+}
+
+struct RelRegistry {
+    next_rel_num: u32,
+    next_docpr_id: u32,
+    next_bookmark_id: u32,
+    next_media_idx: u32,
+    /// `(rId, rel_type, target, is_external)`
+    rels: Vec<(String, &'static str, String, bool)>,
+    /// Embedded media entries `(zip_path, bytes)`
+    media_files: Vec<(String, Vec<u8>)>,
+    /// Cache from `image_id` -> `(rId, width_emu, height_emu)`
+    image_cache: HashMap<HandleId, (String, i64, i64)>,
+    /// Used media formats (for `[Content_Types].xml`)
+    has_png: bool,
+    has_jpeg: bool,
+    /// Ordered footnotes committed into `word/footnotes.xml`: `(docx_fn_id, HandleId)`
+    committed_footnotes: Vec<(u32, HandleId)>,
+    footnote_id_map: HashMap<HandleId, u32>,
+}
+
+impl RelRegistry {
+    fn new() -> Self {
+        Self {
+            // rId1=styles, rId2=numbering, rId3=settings, rId4=footnotes (optional)
+            next_rel_num: 10,
+            next_docpr_id: 1,
+            next_bookmark_id: 1,
+            next_media_idx: 1,
+            rels: Vec::new(),
+            media_files: Vec::new(),
+            image_cache: HashMap::new(),
+            has_png: false,
+            has_jpeg: false,
+            committed_footnotes: Vec::new(),
+            footnote_id_map: HashMap::new(),
+        }
+    }
+
+    fn alloc_rel_id(&mut self) -> String {
+        let id = format!("rId{}", self.next_rel_num);
+        self.next_rel_num += 1;
+        id
+    }
+
+    fn add_hyperlink(&mut self, uri: &str) -> String {
+        let rid = self.alloc_rel_id();
+        self.rels.push((
+            rid.clone(),
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink",
+            uri.to_owned(),
+            true,
+        ));
+        rid
+    }
+
+    fn ensure_image(
+        &mut self,
+        img: &CapturedImage,
+        enable_pdf_raster: bool,
+        two_column: bool,
+    ) -> Option<(String, i64, i64)> {
+        if let Some(cached) = self.image_cache.get(&img.id) {
+            return Some(cached.clone());
+        }
+        let prepared: PreparedMedia = prepare_media(img, enable_pdf_raster, two_column)?;
+        let ext = match prepared.format {
+            MediaFormat::Png => {
+                self.has_png = true;
+                "png"
+            }
+            MediaFormat::Jpeg => {
+                self.has_jpeg = true;
+                "jpeg"
+            }
+        };
+        let filename = format!("image{}.{ext}", self.next_media_idx);
+        self.next_media_idx += 1;
+        let zip_path = format!("word/media/{filename}");
+        let rel_target = format!("media/{filename}");
+        let rid = self.alloc_rel_id();
+        self.rels.push((
+            rid.clone(),
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image",
+            rel_target,
+            false,
+        ));
+        self.media_files.push((zip_path, prepared.bytes));
+        let entry = (rid, prepared.width_emu, prepared.height_emu);
+        self.image_cache.insert(img.id, entry.clone());
+        Some(entry)
+    }
+
+    fn register_footnote(&mut self, fn_handle: HandleId) -> u32 {
+        if let Some(&existing) = self.footnote_id_map.get(&fn_handle) {
+            return existing;
+        }
+        let docx_id = (self.committed_footnotes.len() as u32) + 1;
+        self.committed_footnotes.push((docx_id, fn_handle));
+        self.footnote_id_map.insert(fn_handle, docx_id);
+        docx_id
+    }
+}
+
+/// Writes the full `.docx` archive to `output_path`.
+pub fn write_docx(output_path: &Path, arena: &DocumentArena) -> Result<(), DocxError> {
+    if let Some(parent) = output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut rels = RelRegistry::new();
+    let document_xml = build_document_xml(arena, &mut rels);
+    let has_footnotes = !rels.committed_footnotes.is_empty();
+    let footnotes_xml = if has_footnotes {
+        Some(build_footnotes_xml(arena, &mut rels))
+    } else {
+        None
+    };
+
+    let file = File::create(output_path)?;
+    let mut zip = zip::ZipWriter::new(file);
+    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    zip.start_file("[Content_Types].xml", opts)?;
+    zip.write_all(build_content_types_xml(&rels, has_footnotes).as_bytes())?;
+
+    zip.start_file("_rels/.rels", opts)?;
+    zip.write_all(root_rels_xml().as_bytes())?;
+
+    zip.start_file("word/document.xml", opts)?;
+    zip.write_all(document_xml.as_bytes())?;
+
+    zip.start_file("word/_rels/document.xml.rels", opts)?;
+    zip.write_all(build_document_rels_xml(&rels, has_footnotes).as_bytes())?;
+
+    zip.start_file("word/styles.xml", opts)?;
+    zip.write_all(styles_xml(arena.two_column).as_bytes())?;
+
+    zip.start_file("word/numbering.xml", opts)?;
+    zip.write_all(numbering_xml().as_bytes())?;
+
+    zip.start_file("word/settings.xml", opts)?;
+    zip.write_all(settings_xml().as_bytes())?;
+
+    if let Some(fn_xml) = footnotes_xml {
+        zip.start_file("word/footnotes.xml", opts)?;
+        zip.write_all(fn_xml.as_bytes())?;
+    }
+
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    for (zip_path, bytes) in &rels.media_files {
+        zip.start_file(zip_path, stored)?;
+        zip.write_all(bytes)?;
+    }
+
+    zip.finish()?;
+    Ok(())
+}
+
+fn build_document_xml(arena: &DocumentArena, rels: &mut RelRegistry) -> String {
+    let mut out = String::with_capacity(32 * 1024);
+    out.push_str(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+            xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"
+            xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+            xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+            xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
+<w:body>"#,
+    );
+
+    // Filter out effectively-empty blocks before layout-section planning so skipped
+    // empty paragraphs never break Title/Author/Figure+Caption adjacency or emit empty sections.
+    let visible_blocks: Vec<&CommittedBlock> = arena
+        .committed
+        .iter()
+        .filter(|b| is_visible_block(b, arena))
+        .collect();
+
+    // Track whether the current continuous section is 1-col (false) or 2-col (true).
+    let mut currently_two_col = !arena.two_column;
+    if visible_blocks.is_empty() {
+        out.push_str("<w:p/>");
+    } else {
+        // Assign each visible committed block to 1-column (full width) vs 2-column:
+        // - Leading Title / Author / Date + any leading full-width teaser figure & caption -> 1-col
+        // - Later full-width figure* (`width > 280pt`) + its immediately following caption -> 1-col
+        // - Everything else -> 2-col
+        let block_is_full_width = compute_full_width_flags(&visible_blocks, arena);
+        currently_two_col =
+            arena.two_column && !block_is_full_width.first().copied().unwrap_or(false);
+
+        for (idx, block) in visible_blocks.iter().enumerate() {
+            let want_two_col = arena.two_column && !block_is_full_width[idx];
+            if arena.two_column && want_two_col != currently_two_col {
+                // Close the previous continuous section with its column count.
+                emit_continuous_section_break(&mut out, currently_two_col);
+                currently_two_col = want_two_col;
+            }
+            let in_narrow_col = currently_two_col;
+            match block {
+                CommittedBlock::Paragraph(par_id) => {
+                    if let Some(par) = arena.paragraphs.get(par_id) {
+                        emit_paragraph(&mut out, par, arena, rels, None, in_narrow_col, None);
+                    }
+                }
+                CommittedBlock::DisplayMath { math_id, eqno } => {
+                    if let Some(math) = arena.maths.get(math_id) {
+                        let mut m = math.clone();
+                        if m.eqno.is_none() && eqno.is_some() {
+                            m.eqno = eqno.clone();
+                        }
+                        emit_display_omml_paragraph(&mut out, &m, in_narrow_col, Some(arena));
+                    }
+                }
+                CommittedBlock::Table(tbl_id) => {
+                    if let Some(tbl) = arena.tables.get(tbl_id) {
+                        emit_table_or_math_align(&mut out, tbl, arena, rels, in_narrow_col);
+                    }
+                }
+                CommittedBlock::Image(img_id) => {
+                    if let Some(img) = arena.images.get(img_id) {
+                        emit_standalone_image_paragraph(
+                            &mut out,
+                            img,
+                            arena.enable_pdf_raster,
+                            in_narrow_col,
+                            rels,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if arena.two_column {
+        let cols_xml = if currently_two_col {
+            r#"<w:cols w:num="2" w:space="380"/>"#
+        } else {
+            r#"<w:cols w:num="1"/>"#
+        };
+        out.push_str(
+            r#"<w:sectPr>
+  <w:type w:val="continuous"/>
+  <w:pgSz w:w="11906" w:h="16838"/>
+  <w:pgMar w:top="1080" w:right="1080" w:bottom="1080" w:left="1080" w:header="540" w:footer="540" w:gutter="0"/>
+  "#,
+        );
+        out.push_str(cols_xml);
+        out.push_str("\n</w:sectPr>\n</w:body>\n</w:document>");
+    } else {
+        // Standard single-column page margins (1 inch)
+        out.push_str(
+            r#"<w:sectPr>
+  <w:pgSz w:w="11906" w:h="16838"/>
+  <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/>
+</w:sectPr>
+</w:body>
+</w:document>"#,
+        );
+    }
+    out
+}
+
+fn emit_continuous_section_break(out: &mut String, prev_was_two_col: bool) {
+    out.push_str(
+        r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/><w:sectPr><w:type w:val="continuous"/><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1080" w:right="1080" w:bottom="1080" w:left="1080" w:header="540" w:footer="540" w:gutter="0"/>"#,
+    );
+    if prev_was_two_col {
+        out.push_str(r#"<w:cols w:num="2" w:space="380"/>"#);
+    } else {
+        out.push_str(r#"<w:cols w:num="1"/>"#);
+    }
+    out.push_str("</w:sectPr></w:pPr></w:p>");
+}
+
+fn block_has_full_width_image(block: &CommittedBlock, arena: &DocumentArena) -> bool {
+    match block {
+        CommittedBlock::Image(id) => arena.images.get(id).is_some_and(is_full_width_image),
+        CommittedBlock::Paragraph(pid) => arena.paragraphs.get(pid).is_some_and(|p| {
+            p.inlines.iter().any(|inl| match inl {
+                InlineNode::Image { image_id } => {
+                    arena.images.get(image_id).is_some_and(is_full_width_image)
+                }
+                _ => false,
+            })
+        }),
+        _ => false,
+    }
+}
+
+fn is_visible_block(block: &CommittedBlock, arena: &DocumentArena) -> bool {
+    match block {
+        CommittedBlock::Paragraph(pid) => arena
+            .paragraphs
+            .get(pid)
+            .is_some_and(|p| !p.is_effectively_empty() || !p.bookmarks.is_empty()),
+        CommittedBlock::DisplayMath { math_id, .. } => arena
+            .maths
+            .get(math_id)
+            .is_some_and(|m| !m.nodes.is_empty() || m.eqno.is_some()),
+        CommittedBlock::Table(tid) => arena.tables.get(tid).is_some_and(|tbl| {
+            tbl.rows.iter().any(|r| {
+                r.cells.iter().any(|c| {
+                    c.block_handles.iter().any(|&(kind, hid)| match kind {
+                        ANCHOR_PAR => arena
+                            .paragraphs
+                            .get(&hid)
+                            .is_some_and(|p| !p.is_effectively_empty()),
+                        ANCHOR_MATH => arena.maths.get(&hid).is_some_and(|m| !m.nodes.is_empty()),
+                        ANCHOR_IMAGE | ANCHOR_TABLE_START => true,
+                        _ => false,
+                    })
+                })
+            })
+        }),
+        CommittedBlock::Image(iid) => arena.images.contains_key(iid),
+    }
+}
+
+fn compute_full_width_flags(blocks: &[&CommittedBlock], arena: &DocumentArena) -> Vec<bool> {
+    let n = blocks.len();
+    let mut full = vec![false; n];
+    if !arena.two_column {
+        return full;
+    }
+
+    // 1. Leading Title / Author / Date + optional teaser figure & caption
+    let mut i = 0;
+    while i < n && i < 12 {
+        let is_hdr = match blocks[i] {
+            CommittedBlock::Paragraph(pid) => arena.paragraphs.get(pid).is_some_and(|p| {
+                matches!(p.role, BlockRole::Title | BlockRole::Author | BlockRole::Date)
+            }),
+            CommittedBlock::Table(tid) => arena.tables.get(tid).is_some_and(is_author_layout_table),
+            _ => false,
+        };
+        if is_hdr {
+            full[i] = true;
+            i += 1;
+        } else if i > 0 && block_has_full_width_image(blocks[i], arena) {
+            full[i] = true;
+            i += 1;
+            if i < n
+                && let CommittedBlock::Paragraph(cpid) = blocks[i]
+                && arena.paragraphs.get(cpid).is_some_and(|p| p.role == BlockRole::Caption)
+            {
+                full[i] = true;
+                i += 1;
+            }
+            break;
+        } else {
+            break;
+        }
+    }
+
+    // 2. Any later full-width figure* (`width > 280pt`) + its immediately following Caption
+    let mut k = i;
+    while k < n {
+        if block_has_full_width_image(blocks[k], arena) {
+            full[k] = true;
+            if k + 1 < n
+                && let CommittedBlock::Paragraph(cpid) = blocks[k + 1]
+                && arena.paragraphs.get(cpid).is_some_and(|p| p.role == BlockRole::Caption)
+            {
+                full[k + 1] = true;
+                k += 2;
+                continue;
+            }
+        }
+        k += 1;
+    }
+
+    full
+}
+
+fn is_author_layout_table(tbl: &CapturedTable) -> bool {
+    let has_any_rule = tbl
+        .rows
+        .iter()
+        .any(|r| r.top_rule_sp > 0 || r.bottom_rule_sp > 0);
+    if has_any_rule || tbl.is_math_align {
+        return false;
+    }
+    let max_cols = tbl
+        .rows
+        .iter()
+        .map(|r| r.cells.iter().map(|c| c.colspan.max(1) as usize).sum::<usize>())
+        .max()
+        .unwrap_or(0);
+    let env_low = tbl.env_name.to_ascii_lowercase();
+    max_cols <= 1
+        && tbl.rows.len() <= 4
+        && (env_low.is_empty()
+            || env_low == "document"
+            || env_low == "center"
+            || env_low.contains("author"))
+}
+
+fn emit_paragraph(
+    out: &mut String,
+    par: &CapturedParagraph,
+    arena: &DocumentArena,
+    rels: &mut RelRegistry,
+    align_override: Option<CellAlign>,
+    in_narrow_col: bool,
+    cell_font_half_pt: Option<u32>,
+) {
+    if par.is_effectively_empty() && par.bookmarks.is_empty() {
+        return;
+    }
+
+    out.push_str("<w:p>");
+
+    // Center image-only paragraphs automatically
+    let is_image_only = !par.inlines.is_empty()
+        && par
+            .inlines
+            .iter()
+            .all(|n| matches!(n, InlineNode::Image { .. }));
+
+    // Paragraph properties
+    let style_id = match par.role {
+        BlockRole::Paragraph => None,
+        BlockRole::Title => Some("Title"),
+        BlockRole::Author | BlockRole::Date => Some("Author"),
+        BlockRole::AbstractTitle => Some("AbstractTitle"),
+        BlockRole::AbstractBody => Some("AbstractBody"),
+        BlockRole::Heading(1) => Some("Heading1"),
+        BlockRole::Heading(2) => Some("Heading2"),
+        BlockRole::Heading(3) => Some("Heading3"),
+        BlockRole::Heading(_) => Some("Heading4"),
+        BlockRole::ListItem { .. } => None,
+        BlockRole::Caption => Some("Caption"),
+        BlockRole::Quote => Some("Quote"),
+        BlockRole::CodeBlock => Some("CodeBlock"),
+        BlockRole::BibliographyItem => Some("BibliographyItem"),
+    };
+
+    let has_list = matches!(par.role, BlockRole::ListItem { .. });
+    if style_id.is_some() || has_list || align_override.is_some() || is_image_only {
+        out.push_str("<w:pPr>");
+        if let Some(sid) = style_id {
+            out.push_str("<w:pStyle w:val=\"");
+            out.push_str(sid);
+            out.push_str("\"/>");
+        }
+        if let BlockRole::ListItem { ordered, level } = par.role {
+            let num_id = if ordered { 2 } else { 1 };
+            let ilvl = level.min(3);
+            out.push_str("<w:numPr><w:ilvl w:val=\"");
+            out.push_str(&ilvl.to_string());
+            out.push_str("\"/><w:numId w:val=\"");
+            out.push_str(&num_id.to_string());
+            out.push_str("\"/></w:numPr>");
+        }
+        if let Some(al) = align_override {
+            let jc = match al {
+                CellAlign::Left => "left",
+                CellAlign::Center => "center",
+                CellAlign::Right => "right",
+            };
+            out.push_str("<w:jc w:val=\"");
+            out.push_str(jc);
+            out.push_str("\"/>");
+            out.push_str("<w:spacing w:before=\"15\" w:after=\"15\" w:line=\"210\" w:lineRule=\"auto\"/>");
+        } else if is_image_only {
+            out.push_str("<w:keepNext/><w:jc w:val=\"center\"/><w:spacing w:before=\"60\" w:after=\"40\"/>");
+        }
+        out.push_str("</w:pPr>");
+    }
+
+    // Emit bookmark anchors (for internal cross-references / \label)
+    let mut open_bookmarks = Vec::new();
+    for bm in &par.bookmarks {
+        let bm_id = rels.next_bookmark_id;
+        rels.next_bookmark_id += 1;
+        out.push_str("<w:bookmarkStart w:id=\"");
+        out.push_str(&bm_id.to_string());
+        out.push_str("\" w:name=\"");
+        push_xml_escaped(out, &sanitize_bookmark_name(bm));
+        out.push_str("\"/>");
+        open_bookmarks.push(bm_id);
+    }
+
+    let inherit_heading_style = matches!(
+        par.role,
+        BlockRole::Title | BlockRole::Heading(_) | BlockRole::AbstractTitle
+    );
+
+    // Strip redundant leading bullet glyph captured from LaTeX `itemize` (either plain
+    // text `•` or inline math `$\bullet$`) when Word's `<w:numPr>` bullet is active.
+    let mut need_strip_bullet = matches!(par.role, BlockRole::ListItem { ordered: false, .. });
+
+    for inline in &par.inlines {
+        if need_strip_bullet {
+            match inline {
+                InlineNode::Math { math_id, .. } => {
+                    if let Some(m) = arena.maths.get(math_id)
+                        && m.nodes.len() == 1
+                        && let crate::math_noad::MathNode::Symbol { ref text, .. } = m.nodes[0]
+                        && matches!(text.as_str(), "•" | "◦" | "▪" | "‣" | "·" | "−" | "–" | "-")
+                    {
+                        need_strip_bullet = false;
+                        continue;
+                    }
+                    need_strip_bullet = false;
+                }
+                InlineNode::Text { text, style } => {
+                    let trimmed = text.trim_start();
+                    if let Some(rest) = trimmed
+                        .strip_prefix('•')
+                        .or_else(|| trimmed.strip_prefix('◦'))
+                        .or_else(|| trimmed.strip_prefix('▪'))
+                        .or_else(|| trimmed.strip_prefix('‣'))
+                        .or_else(|| trimmed.strip_prefix('–'))
+                        .or_else(|| trimmed.strip_prefix('-'))
+                    {
+                        need_strip_bullet = false;
+                        let cleaned = rest.trim_start();
+                        if !cleaned.is_empty() {
+                            emit_text_run(
+                                out,
+                                cleaned,
+                                style,
+                                inherit_heading_style,
+                                false,
+                                cell_font_half_pt,
+                            );
+                        }
+                        continue;
+                    }
+                    if !trimmed.is_empty() {
+                        need_strip_bullet = false;
+                    }
+                }
+                _ => {
+                    need_strip_bullet = false;
+                }
+            }
+        }
+        emit_inline(
+            out,
+            inline,
+            arena,
+            rels,
+            inherit_heading_style,
+            in_narrow_col,
+            cell_font_half_pt,
+        );
+    }
+
+    for bm_id in open_bookmarks {
+        out.push_str("<w:bookmarkEnd w:id=\"");
+        out.push_str(&bm_id.to_string());
+        out.push_str("\"/>");
+    }
+
+    out.push_str("</w:p>");
+}
+
+fn emit_inline(
+    out: &mut String,
+    inline: &InlineNode,
+    arena: &DocumentArena,
+    rels: &mut RelRegistry,
+    suppress_explicit_bold_size: bool,
+    in_narrow_col: bool,
+    size_override: Option<u32>,
+) {
+    match inline {
+        InlineNode::Text { text, style } => {
+            emit_text_run(out, text, style, suppress_explicit_bold_size, false, size_override);
+        }
+        InlineNode::Math { math_id, .. } => {
+            if let Some(math) = arena.maths.get(math_id) {
+                emit_inline_omml(out, math, Some(arena));
+            }
+        }
+        InlineNode::Image { image_id } => {
+            if let Some(img) = arena.images.get(image_id) {
+                emit_image_run(out, img, arena.enable_pdf_raster, in_narrow_col, rels);
+            }
+        }
+        InlineNode::FootnoteRef { footnote_id } => {
+            let docx_fn_id = rels.register_footnote(*footnote_id);
+            out.push_str("<w:r><w:rPr><w:rStyle w:val=\"FootnoteReference\"/></w:rPr><w:footnoteReference w:id=\"");
+            out.push_str(&docx_fn_id.to_string());
+            out.push_str("\"/></w:r>");
+        }
+        InlineNode::Hyperlink { target, children } => {
+            match target {
+                LinkTarget::External(uri) => {
+                    let rid = rels.add_hyperlink(uri);
+                    out.push_str("<w:hyperlink r:id=\"");
+                    out.push_str(&rid);
+                    out.push_str("\">");
+                }
+                LinkTarget::Internal(anchor) => {
+                    out.push_str("<w:hyperlink w:anchor=\"");
+                    push_xml_escaped(out, &sanitize_bookmark_name(anchor));
+                    out.push_str("\">");
+                }
+            }
+            for child in children {
+                match child {
+                    InlineNode::Text { text, style } => {
+                        emit_text_run(
+                            out,
+                            text,
+                            style,
+                            suppress_explicit_bold_size,
+                            true,
+                            size_override,
+                        );
+                    }
+                    other => emit_inline(
+                        out,
+                        other,
+                        arena,
+                        rels,
+                        suppress_explicit_bold_size,
+                        in_narrow_col,
+                        size_override,
+                    ),
+                }
+            }
+            out.push_str("</w:hyperlink>");
+        }
+        InlineNode::LineBreak => {
+            out.push_str("<w:r><w:br/></w:r>");
+        }
+    }
+}
+
+fn emit_text_run(
+    out: &mut String,
+    text: &str,
+    style: &RunStyle,
+    suppress_explicit_bold_size: bool,
+    is_hyperlink: bool,
+    size_override: Option<u32>,
+) {
+    if text.is_empty() {
+        return;
+    }
+    out.push_str("<w:r>");
+    let emit_bold = style.bold && !suppress_explicit_bold_size;
+    let emit_sz = if let Some(ov) = size_override {
+        Some(ov)
+    } else if suppress_explicit_bold_size {
+        None
+    } else {
+        // Only emit explicit run font size when noticeably different from 9-11pt default
+        style
+            .font_size_half_pt
+            .filter(|&hp| !(18..=22).contains(&hp))
+    };
+    let has_rpr = is_hyperlink
+        || emit_bold
+        || style.italic
+        || style.monospace
+        || style.small_caps
+        || emit_sz.is_some()
+        || style.color_hex.is_some()
+        || style.superscript
+        || style.subscript;
+
+    if has_rpr {
+        out.push_str("<w:rPr>");
+        if is_hyperlink {
+            out.push_str("<w:rStyle w:val=\"Hyperlink\"/>");
+        }
+        if style.monospace {
+            out.push_str(
+                "<w:rFonts w:ascii=\"Consolas\" w:hAnsi=\"Consolas\" w:eastAsia=\"SimSun\" w:cs=\"Consolas\"/>",
+            );
+        }
+        if emit_bold {
+            out.push_str("<w:b/><w:bCs/>");
+        }
+        if style.italic {
+            out.push_str("<w:i/><w:iCs/>");
+        }
+        if style.small_caps {
+            out.push_str("<w:smallCaps/>");
+        }
+        if let Some(ref hex) = style.color_hex {
+            out.push_str("<w:color w:val=\"");
+            push_xml_escaped(out, hex);
+            out.push_str("\"/>");
+        }
+        if let Some(hp) = emit_sz {
+            out.push_str("<w:sz w:val=\"");
+            out.push_str(&hp.to_string());
+            out.push_str("\"/><w:szCs w:val=\"");
+            out.push_str(&hp.to_string());
+            out.push_str("\"/>");
+        }
+        if style.superscript {
+            out.push_str("<w:vertAlign w:val=\"superscript\"/>");
+        } else if style.subscript {
+            out.push_str("<w:vertAlign w:val=\"subscript\"/>");
+        }
+        out.push_str("</w:rPr>");
+    }
+
+    out.push_str("<w:t xml:space=\"preserve\">");
+    push_xml_escaped(out, text);
+    out.push_str("</w:t></w:r>");
+}
+
+fn emit_table_or_math_align(
+    out: &mut String,
+    tbl: &CapturedTable,
+    arena: &DocumentArena,
+    rels: &mut RelRegistry,
+    in_narrow_col: bool,
+) {
+    if tbl.rows.is_empty() {
+        return;
+    }
+
+    // If this `\halign` came from a display math alignment (`align`, `gather`, `eqnarray`),
+    // check whether every cell contains math handles and emit native OMML `<m:eqArr>`.
+    if tbl.is_math_align {
+        let mut math_rows: Vec<Vec<&CapturedMath>> = Vec::new();
+        for row in &tbl.rows {
+            let mut row_maths = Vec::new();
+            for cell in &row.cells {
+                for &(kind, hid) in &cell.block_handles {
+                    if kind == ANCHOR_MATH
+                        && let Some(m) = arena.maths.get(&hid)
+                        && !m.nodes.is_empty()
+                    {
+                        row_maths.push(m);
+                    } else if kind == ANCHOR_PAR
+                        && let Some(par) = arena.paragraphs.get(&hid)
+                    {
+                        for inl in &par.inlines {
+                            if let InlineNode::Math { math_id, .. } = inl
+                                && let Some(m) = arena.maths.get(math_id)
+                                && !m.nodes.is_empty()
+                            {
+                                row_maths.push(m);
+                            }
+                        }
+                    }
+                }
+            }
+            if !row_maths.is_empty() {
+                math_rows.push(row_maths);
+            }
+        }
+        if !math_rows.is_empty() {
+            emit_eqarr_paragraph(out, &math_rows, Some(arena));
+            return;
+        }
+    }
+
+    // Unwrap borderless 1-column author/layout tabular blocks (e.g. ieeeconf `\author`)
+    // directly into centered Author paragraphs instead of drawing a boxed table.
+    if is_author_layout_table(tbl) {
+        for row in &tbl.rows {
+            for cell in &row.cells {
+                for &(kind, hid) in &cell.block_handles {
+                    if kind == ANCHOR_PAR
+                        && let Some(par) = arena.paragraphs.get(&hid)
+                        && !par.is_effectively_empty()
+                    {
+                        let mut author_par = par.clone();
+                        author_par.role = BlockRole::Author;
+                        emit_paragraph(out, &author_par, arena, rels, None, in_narrow_col, None);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // Drop completely empty layout tables (e.g. invisible spacing alignments)
+    let has_visible_content = tbl.rows.iter().any(|r| {
+        r.cells.iter().any(|c| {
+            c.block_handles.iter().any(|&(kind, hid)| match kind {
+                ANCHOR_PAR => arena
+                    .paragraphs
+                    .get(&hid)
+                    .is_some_and(|p| !p.is_effectively_empty()),
+                ANCHOR_MATH => arena.maths.get(&hid).is_some_and(|m| !m.nodes.is_empty()),
+                ANCHOR_IMAGE | ANCHOR_TABLE_START => true,
+                _ => false,
+            })
+        })
+    });
+    if !has_visible_content {
+        return;
+    }
+
+    // Compute total grid columns and content-proportional column widths
+    let max_cols = tbl
+        .rows
+        .iter()
+        .map(|r| {
+            r.cells
+                .iter()
+                .map(|c| c.colspan.max(1) as usize)
+                .sum::<usize>()
+        })
+        .max()
+        .unwrap_or(1)
+        .max(1);
+
+    let mut col_weights = vec![3usize; max_cols];
+    for row in &tbl.rows {
+        let mut c_idx = 0usize;
+        for cell in &row.cells {
+            let span = cell.colspan.max(1) as usize;
+            if span == 1 && c_idx < max_cols {
+                let mut len = 0usize;
+                for &(kind, hid) in &cell.block_handles {
+                    if kind == ANCHOR_PAR
+                        && let Some(p) = arena.paragraphs.get(&hid)
+                    {
+                        len = len.max(p.plain_text().trim().chars().count());
+                    }
+                }
+                col_weights[c_idx] = col_weights[c_idx].max(len.clamp(3, 28));
+            }
+            c_idx += span;
+        }
+    }
+
+    let total_width_dxa: usize = if in_narrow_col { 4680 } else { 9026 };
+    let weight_sum: usize = col_weights.iter().sum::<usize>().max(1);
+    let col_widths: Vec<usize> = col_weights
+        .iter()
+        .map(|&w| ((total_width_dxa * w) / weight_sum).max(360))
+        .collect();
+
+    // Compact table font size so 6-8 column tables never wrap mid-word inside 2-column layouts
+    let cell_font_half_pt = if in_narrow_col && max_cols >= 6 {
+        Some(15) // 7.5pt
+    } else if in_narrow_col || max_cols >= 5 {
+        Some(17) // 8.5pt
+    } else {
+        Some(18) // 9pt
+    };
+
+    // Only paint top/bottom rules if the LaTeX table actually had horizontal rules
+    // (\hline / \toprule / \midrule / \bottomrule). Borderless layout alignments stay clean.
+    let has_any_rule = tbl
+        .rows
+        .iter()
+        .any(|r| r.top_rule_sp > 0 || r.bottom_rule_sp > 0);
+    let top_rule = tbl.rows.first().map(|r| r.top_rule_sp).unwrap_or(0);
+    let bot_rule = tbl.rows.last().map(|r| r.bottom_rule_sp).unwrap_or(0);
+
+    out.push_str("<w:tbl>");
+    out.push_str("<w:tblPr>");
+    out.push_str("<w:tblStyle w:val=\"AcademicTable\"/>");
+    out.push_str("<w:tblW w:w=\"5000\" w:type=\"pct\"/>");
+    out.push_str("<w:tblLayout w:type=\"autofit\"/>");
+    out.push_str("<w:jc w:val=\"center\"/>");
+    if in_narrow_col && max_cols >= 5 {
+        out.push_str("<w:tblCellMar><w:top w:w=\"24\" w:type=\"dxa\"/><w:left w:w=\"28\" w:type=\"dxa\"/><w:bottom w:w=\"24\" w:type=\"dxa\"/><w:right w:w=\"28\" w:type=\"dxa\"/></w:tblCellMar>");
+    }
+    out.push_str("<w:tblBorders>");
+    if top_rule > 0 || has_any_rule {
+        let sz = if top_rule > 0 {
+            rule_sp_to_eighth_pt(top_rule)
+        } else {
+            10
+        };
+        out.push_str("<w:top w:val=\"single\" w:sz=\"");
+        out.push_str(&sz.to_string());
+        out.push_str("\" w:space=\"0\" w:color=\"000000\"/>");
+    } else {
+        out.push_str("<w:top w:val=\"none\"/>");
+    }
+    if bot_rule > 0 || has_any_rule {
+        let sz = if bot_rule > 0 {
+            rule_sp_to_eighth_pt(bot_rule)
+        } else {
+            10
+        };
+        out.push_str("<w:bottom w:val=\"single\" w:sz=\"");
+        out.push_str(&sz.to_string());
+        out.push_str("\" w:space=\"0\" w:color=\"000000\"/>");
+    } else {
+        out.push_str("<w:bottom w:val=\"none\"/>");
+    }
+    out.push_str("<w:left w:val=\"none\"/><w:right w:val=\"none\"/>");
+    out.push_str("<w:insideH w:val=\"none\"/><w:insideV w:val=\"none\"/>");
+    out.push_str("</w:tblBorders>");
+    out.push_str("</w:tblPr>");
+
+    out.push_str("<w:tblGrid>");
+    for &col_w in &col_widths {
+        out.push_str("<w:gridCol w:w=\"");
+        out.push_str(&col_w.to_string());
+        out.push_str("\"/>");
+    }
+    out.push_str("</w:tblGrid>");
+
+    let row_count = tbl.rows.len();
+    for (r_idx, row) in tbl.rows.iter().enumerate() {
+        out.push_str("<w:tr>");
+        if r_idx == 0 {
+            out.push_str("<w:trPr><w:tblHeader/></w:trPr>");
+        }
+        let mut emitted_cols = 0usize;
+        for cell in &row.cells {
+            let span = cell.colspan.max(1) as usize;
+            emitted_cols += span;
+            out.push_str("<w:tc><w:tcPr>");
+            if span > 1 {
+                out.push_str("<w:gridSpan w:val=\"");
+                out.push_str(&span.to_string());
+                out.push_str("\"/>");
+            }
+            let has_top = row.top_rule_sp > 0 && r_idx > 0;
+            let has_bot = row.bottom_rule_sp > 0 && r_idx + 1 < row_count;
+            if has_top || has_bot {
+                out.push_str("<w:tcBorders>");
+                if has_top {
+                    let sz = rule_sp_to_eighth_pt(row.top_rule_sp);
+                    out.push_str("<w:top w:val=\"single\" w:sz=\"");
+                    out.push_str(&sz.to_string());
+                    out.push_str("\" w:space=\"0\" w:color=\"000000\"/>");
+                }
+                if has_bot {
+                    let sz = rule_sp_to_eighth_pt(row.bottom_rule_sp);
+                    out.push_str("<w:bottom w:val=\"single\" w:sz=\"");
+                    out.push_str(&sz.to_string());
+                    out.push_str("\" w:space=\"0\" w:color=\"000000\"/>");
+                }
+                out.push_str("</w:tcBorders>");
+            }
+            out.push_str("<w:vAlign w:val=\"center\"/>");
+            out.push_str("</w:tcPr>");
+
+            let mut emitted_any = false;
+            for &(kind, hid) in &cell.block_handles {
+                match kind {
+                    ANCHOR_PAR => {
+                        if let Some(par) = arena.paragraphs.get(&hid)
+                            && !par.is_effectively_empty()
+                        {
+                            emit_paragraph(
+                                out,
+                                par,
+                                arena,
+                                rels,
+                                Some(cell.align),
+                                in_narrow_col,
+                                cell_font_half_pt,
+                            );
+                            emitted_any = true;
+                        }
+                    }
+                    ANCHOR_MATH => {
+                        if let Some(math) = arena.maths.get(&hid) {
+                            out.push_str("<w:p><w:pPr><w:jc w:val=\"center\"/></w:pPr>");
+                            emit_inline_omml(out, math, Some(arena));
+                            out.push_str("</w:p>");
+                            emitted_any = true;
+                        }
+                    }
+                    ANCHOR_TABLE_START => {
+                        if let Some(nested) = arena.tables.get(&hid) {
+                            emit_table_or_math_align(out, nested, arena, rels, in_narrow_col);
+                            emitted_any = true;
+                        }
+                    }
+                    ANCHOR_IMAGE => {
+                        if let Some(img) = arena.images.get(&hid) {
+                            emit_standalone_image_paragraph(
+                                out,
+                                img,
+                                arena.enable_pdf_raster,
+                                in_narrow_col,
+                                rels,
+                            );
+                            emitted_any = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !emitted_any {
+                out.push_str("<w:p/>");
+            }
+            out.push_str("</w:tc>");
+        }
+        while emitted_cols < max_cols {
+            out.push_str("<w:tc><w:p/></w:tc>");
+            emitted_cols += 1;
+        }
+        out.push_str("</w:tr>");
+    }
+
+    out.push_str("</w:tbl>");
+    out.push_str("<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"40\"/></w:pPr></w:p>");
+}
+
+fn rule_sp_to_eighth_pt(sp: i32) -> u32 {
+    // 1 pt = 65536 sp; Word border sz is in 1/8 pt (0.5pt = 4, 1pt = 8, 1.5pt = 12).
+    let eighth = ((sp as i64) * 8 + 32768) / 65536;
+    eighth.clamp(4, 16) as u32
+}
+
+fn emit_standalone_image_paragraph(
+    out: &mut String,
+    img: &CapturedImage,
+    enable_pdf_raster: bool,
+    two_column: bool,
+    rels: &mut RelRegistry,
+) {
+    out.push_str("<w:p><w:pPr><w:keepNext/><w:jc w:val=\"center\"/><w:spacing w:before=\"60\" w:after=\"40\"/></w:pPr>");
+    emit_image_run(out, img, enable_pdf_raster, two_column, rels);
+    out.push_str("</w:p>");
+}
+
+fn emit_image_run(
+    out: &mut String,
+    img: &CapturedImage,
+    enable_pdf_raster: bool,
+    two_column: bool,
+    rels: &mut RelRegistry,
+) {
+    let Some((rid, cx, cy)) = rels.ensure_image(img, enable_pdf_raster, two_column) else {
+        // Graceful fallback placeholder if image cannot be read or rasterized
+        out.push_str("<w:r><w:rPr><w:i/><w:color w:val=\"666666\"/></w:rPr><w:t xml:space=\"preserve\">[Figure: ");
+        push_xml_escaped(out, &img.path);
+        out.push_str("]</w:t></w:r>");
+        return;
+    };
+
+    let docpr_id = rels.next_docpr_id;
+    rels.next_docpr_id += 1;
+
+    out.push_str("<w:r><w:drawing><wp:inline distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\">");
+    out.push_str("<wp:extent cx=\"");
+    out.push_str(&cx.to_string());
+    out.push_str("\" cy=\"");
+    out.push_str(&cy.to_string());
+    out.push_str("\"/>");
+    out.push_str("<wp:effectExtent l=\"0\" t=\"0\" r=\"0\" b=\"0\"/>");
+    out.push_str("<wp:docPr id=\"");
+    out.push_str(&docpr_id.to_string());
+    out.push_str("\" name=\"Picture ");
+    out.push_str(&docpr_id.to_string());
+    out.push_str("\"/>");
+    out.push_str("<wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect=\"1\"/></wp:cNvGraphicFramePr>");
+    out.push_str("<a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">");
+    out.push_str("<pic:pic><pic:nvPicPr><pic:cNvPr id=\"");
+    out.push_str(&docpr_id.to_string());
+    out.push_str("\" name=\"");
+    push_xml_escaped(out, &img.path);
+    out.push_str("\"/><pic:cNvPicPr/></pic:nvPicPr>");
+    out.push_str("<pic:blipFill><a:blip r:embed=\"");
+    out.push_str(&rid);
+    out.push_str("\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>");
+    out.push_str("<pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"");
+    out.push_str(&cx.to_string());
+    out.push_str("\" cy=\"");
+    out.push_str(&cy.to_string());
+    out.push_str("\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr>");
+    out.push_str("</pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>");
+}
+
+fn build_footnotes_xml(arena: &DocumentArena, rels: &mut RelRegistry) -> String {
+    let mut out = String::with_capacity(4096);
+    out.push_str(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+             xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+             xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+  <w:footnote w:type="separator" w:id="-1">
+    <w:p><w:r><w:separator/></w:r></w:p>
+  </w:footnote>
+  <w:footnote w:type="continuationSeparator" w:id="0">
+    <w:p><w:r><w:continuationSeparator/></w:r></w:p>
+  </w:footnote>"#,
+    );
+
+    let items: Vec<(u32, HandleId)> = rels.committed_footnotes.clone();
+    for (docx_id, fn_handle) in items {
+        out.push_str("<w:footnote w:id=\"");
+        out.push_str(&docx_id.to_string());
+        out.push_str("\">");
+        if let Some(fn_body) = arena.footnotes.get(&fn_handle) {
+            let mut first = true;
+            for par_id in &fn_body.par_ids {
+                if let Some(par) = arena.paragraphs.get(par_id) {
+                    out.push_str("<w:p><w:pPr><w:pStyle w:val=\"FootnoteText\"/></w:pPr>");
+                    if first {
+                        out.push_str("<w:r><w:rPr><w:rStyle w:val=\"FootnoteReference\"/></w:rPr><w:footnoteRef/></w:r><w:r><w:t xml:space=\"preserve\"> </w:t></w:r>");
+                        first = false;
+                    }
+                    for inl in &par.inlines {
+                        emit_inline(&mut out, inl, arena, rels, false, false, None);
+                    }
+                    out.push_str("</w:p>");
+                }
+            }
+            if first {
+                out.push_str("<w:p/>");
+            }
+        } else {
+            out.push_str("<w:p/>");
+        }
+        out.push_str("</w:footnote>");
+    }
+
+    out.push_str("</w:footnotes>");
+    out
+}
+
+fn build_content_types_xml(rels: &RelRegistry, has_footnotes: bool) -> String {
+    let mut out = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>"#,
+    );
+    if rels.has_png {
+        out.push_str("\n  <Default Extension=\"png\" ContentType=\"image/png\"/>");
+    }
+    if rels.has_jpeg {
+        out.push_str("\n  <Default Extension=\"jpeg\" ContentType=\"image/jpeg\"/>");
+    }
+    out.push_str(
+        r#"
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+  <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+  <Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>
+  <Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>"#,
+    );
+    if has_footnotes {
+        out.push_str(
+            "\n  <Override PartName=\"/word/footnotes.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml\"/>",
+        );
+    }
+    out.push_str("\n</Types>\n");
+    out
+}
+
+fn root_rels_xml() -> &'static str {
+    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>
+"#
+}
+
+fn build_document_rels_xml(rels: &RelRegistry, has_footnotes: bool) -> String {
+    let mut out = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/>"#,
+    );
+    if has_footnotes {
+        out.push_str(
+            "\n  <Relationship Id=\"rId4\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes\" Target=\"footnotes.xml\"/>",
+        );
+    }
+    for (rid, rel_type, target, is_ext) in &rels.rels {
+        out.push_str("\n  <Relationship Id=\"");
+        out.push_str(rid);
+        out.push_str("\" Type=\"");
+        out.push_str(rel_type);
+        out.push_str("\" Target=\"");
+        push_xml_escaped(&mut out, target);
+        out.push('"');
+        if *is_ext {
+            out.push_str(" TargetMode=\"External\"");
+        }
+        out.push_str("/>");
+    }
+    out.push_str("\n</Relationships>\n");
+    out
+}
+
+fn sanitize_bookmark_name(raw: &str) -> String {
+    let mut s = String::with_capacity(raw.len().min(40));
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            s.push(ch);
+        } else {
+            s.push('_');
+        }
+        if s.len() >= 38 {
+            break;
+        }
+    }
+    if s.is_empty() || s.as_bytes()[0].is_ascii_digit() {
+        format!("bm_{s}")
+    } else {
+        s
+    }
+}

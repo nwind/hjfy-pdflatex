@@ -1,0 +1,355 @@
+//! End-to-end LaTeX -> editable DOCX tests for `hjfy-pdflatex`.
+//!
+//! Compiles real bilingual academic LaTeX documents containing:
+//! - Title, author, abstract, multi-level headings, CJK + Latin accents (`Müller`)
+//! - Custom macros (`\newcommand`), `\iffalse` dead branches
+//! - Inline & display math (`\frac`, `\sum`, `\sqrt`, Greek, CJK `\text{...}`, equation numbers)
+//! - Native `\halign` tables (`booktabs` rules, `\multicolumn` `gridSpan`, `tabularx` measurement pass)
+//! - Lists (`itemize`, `enumerate`), footnotes (`\footnote`), external links (`\href`)
+//! - Embedded PDF vector figure rasterized in pure Rust via `hayro`
+//! - `--hjfy-docx-only` mode (writes `.docx`, removes `.pdf`, preserves `.aux`)
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn bin_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_hjfy-pdflatex"))
+}
+
+fn read_zip_entries(docx_path: &Path) -> HashMap<String, Vec<u8>> {
+    let file = File::open(docx_path).expect("open docx zip");
+    let mut archive = zip::ZipArchive::new(file).expect("valid docx zip archive");
+    let mut map = HashMap::new();
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).expect("zip entry");
+        let mut buf = Vec::new();
+        entry.read_to_end(&mut buf).expect("read zip entry");
+        let name = entry.name().expect("utf8 zip entry name").into_owned();
+        map.insert(name, buf);
+    }
+    map
+}
+
+#[test]
+fn e2e_academic_bilingual_paper_to_editable_docx_with_omml_tables_and_hayro_pdf_figure() {
+    let dir = std::env::temp_dir().join("hjfy_e2e_docx_full");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+
+    // 1. First compile a tiny standalone PDF figure using hjfy-pdflatex itself so
+    //    we test real PDF figure inclusion + pure-Rust `hayro` rasterization!
+    let fig_tex = r#"\documentclass{article}
+\pagestyle{empty}
+\begin{document}
+\fbox{\Large Vector Figure 1: $\alpha + \beta$}
+\end{document}
+"#;
+    fs::write(dir.join("fig_vec.tex"), fig_tex).expect("write fig_vec.tex");
+    let fig_out = Command::new(bin_path())
+        .current_dir(&dir)
+        .args([
+            "-halt-on-error",
+            "-interaction=nonstopmode",
+            "fig_vec.tex",
+        ])
+        .output()
+        .expect("compile fig_vec.tex");
+    assert!(
+        fig_out.status.success(),
+        "fig_vec.tex failed:\n{}",
+        String::from_utf8_lossy(&fig_out.stdout)
+    );
+    assert!(dir.join("fig_vec.pdf").is_file());
+
+    // 2. Write a comprehensive bilingual academic paper.
+    let paper_tex = r#"\documentclass{article}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{hyperref}
+
+\newcommand{\ours}{FlashDocx}
+
+\title{基于原生 pdfTeX 的可编辑 DOCX 论文导出}
+\author{张三 \and Müller}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+本文提出 \ours{}，支持中英文混排、原生可编辑数学公式与学术三线表。\iffalse DEAD_BRANCH_SHOULD_NOT_APPEAR \fi
+\end{abstract}
+
+\section{引言与方法}
+这里包含粗体\textbf{重要结论}、斜体\textit{emphasis}、等宽\texttt{code\_fn}、西文重音 Müller 与破折号 --- 以及一个脚注\footnote{这是脚注内容，含行内公式 $a^2 + b^2 = c^2$。}与超链接\href{https://example.org/paper}{项目主页}。
+
+\subsection{核心公式}
+行内公式：$\text{准确率} = \frac{\alpha + \beta}{n}$，以及黑板粗体 $x \in \mathbb{R}^d$ 与开方 $\sqrt{x_i}$。
+\begin{equation}
+\mathcal{L}(\theta) = \sum_{i=1}^{N} \frac{y_i^2}{\sigma_i}
+\end{equation}
+
+\subsection{实验列表与表格}
+\begin{itemize}
+  \item 第一条无序列表项
+  \item 第二条无序列表项
+\end{itemize}
+
+\begin{enumerate}
+  \item 第一条有序步骤
+  \item 第二条有序步骤
+\end{enumerate}
+
+\begin{table}[h]
+\centering
+\caption{不同方法在基准上的对比}
+\begin{tabular}{lcc}
+\toprule
+方法 & \multicolumn{2}{c}{指标表现} \\
+\midrule
+基线模型 & 88.2 & 91.0 \\
+\ours{} & 95.6 & 97.4 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.6\textwidth]{fig_vec.pdf}
+\caption{由 hayro 纯 Rust 渲染的矢量 PDF 插图}
+\end{figure}
+
+\end{document}
+"#;
+    fs::write(dir.join("paper.tex"), paper_tex).expect("write paper.tex");
+
+    let docx_path = dir.join("paper.docx");
+    // Pass 1 (build .aux) + Pass 2 (export .docx with converged refs/equations)
+    for pass in 1..=2 {
+        let mut cmd = Command::new(bin_path());
+        cmd.current_dir(&dir).args([
+            "-halt-on-error",
+            "-file-line-error",
+            "-interaction=nonstopmode",
+        ]);
+        if pass == 2 {
+            cmd.arg(format!("--hjfy-docx={}", docx_path.display()));
+        }
+        cmd.arg("paper.tex");
+        let out = cmd.output().expect("run hjfy-pdflatex");
+        assert!(
+            out.status.success(),
+            "paper.tex pass {pass} failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    assert!(docx_path.is_file(), "expected paper.docx");
+    assert!(dir.join("paper.pdf").is_file(), "default mode preserves paper.pdf");
+
+    let entries = read_zip_entries(&docx_path);
+    for required in [
+        "[Content_Types].xml",
+        "_rels/.rels",
+        "word/document.xml",
+        "word/_rels/document.xml.rels",
+        "word/styles.xml",
+        "word/numbering.xml",
+        "word/settings.xml",
+        "word/footnotes.xml",
+    ] {
+        assert!(entries.contains_key(required), "missing zip part {required}");
+    }
+
+    let doc_xml = String::from_utf8(entries["word/document.xml"].clone()).expect("utf8 doc xml");
+    let fn_xml = String::from_utf8(entries["word/footnotes.xml"].clone()).expect("utf8 fn xml");
+    let rels_xml =
+        String::from_utf8(entries["word/_rels/document.xml.rels"].clone()).expect("utf8 rels xml");
+
+    // 1. Macro expansion, dead branch filtering, CJK + Latin accents
+    assert!(doc_xml.contains("FlashDocx"), "macro expanded:\n{doc_xml}");
+    assert!(
+        !doc_xml.contains("DEAD_BRANCH_SHOULD_NOT_APPEAR"),
+        "dead branch must not appear"
+    );
+    assert!(doc_xml.contains("Müller"), "Latin accent preserved:\n{doc_xml}");
+    assert!(doc_xml.contains("—"), "em-dash preserved:\n{doc_xml}");
+    assert!(
+        doc_xml.contains("<w:b/><w:bCs/></w:rPr><w:t xml:space=\"preserve\">重要结论</w:t>"),
+        "CJK bold styling preserved:\n{doc_xml}"
+    );
+
+    // 2. Semantic styles: headings, lists, caption, hyperlink
+    assert!(doc_xml.contains("w:val=\"Heading1\""), "Heading1 missing:\n{doc_xml}");
+    assert!(doc_xml.contains("w:val=\"Heading2\""), "Heading2 missing:\n{doc_xml}");
+    assert!(doc_xml.contains("<w:numPr>"), "list numPr missing:\n{doc_xml}");
+    assert!(doc_xml.contains("不同方法在基准上的对比"), "table caption missing:\n{doc_xml}");
+    assert!(
+        doc_xml.contains("由 hayro 纯 Rust 渲染的矢量 PDF 插图"),
+        "figure caption missing:\n{doc_xml}"
+    );
+    assert!(
+        rels_xml.contains("https://example.org/paper"),
+        "hyperlink missing:\n{rels_xml}"
+    );
+
+    // 3. Footnotes placed cleanly in footnotes.xml with reference in body
+    assert!(doc_xml.contains("<w:footnoteReference"), "footnote ref missing:\n{doc_xml}");
+    assert!(fn_xml.contains("这是脚注内容"), "footnote body missing:\n{fn_xml}");
+
+    // 4. Native OMML editable math formulas (inline + display + CJK text + fraction + nary + radical)
+    assert!(doc_xml.contains("<m:oMath>"), "inline OMML missing:\n{doc_xml}");
+    assert!(doc_xml.contains("<m:oMathPara>"), "display OMML missing:\n{doc_xml}");
+    assert!(doc_xml.contains("<m:f>"), "OMML fraction missing:\n{doc_xml}");
+    assert!(doc_xml.contains("<m:rad>"), "OMML radical missing:\n{doc_xml}");
+    assert!(doc_xml.contains("m:val=\"∑\""), "OMML sum nary missing:\n{doc_xml}");
+    assert!(doc_xml.contains("准确率"), "CJK inside OMML missing:\n{doc_xml}");
+    assert!(doc_xml.contains("double-struck"), "blackboard bold R missing:\n{doc_xml}");
+
+    // 5. Native Word table with gridSpan for \multicolumn{2}{c}
+    assert!(doc_xml.contains("<w:tbl>"), "table missing:\n{doc_xml}");
+    assert!(doc_xml.contains("<w:gridSpan w:val=\"2\"/>"), "multicolumn gridSpan missing:\n{doc_xml}");
+    assert!(doc_xml.contains("95.6"), "table cell value missing:\n{doc_xml}");
+
+    // 6. PDF figure rasterized via pure-Rust `hayro` and embedded as PNG exactly once
+    let png_media = entries
+        .iter()
+        .find(|(k, _)| k.starts_with("word/media/image") && k.ends_with(".png"));
+    assert!(
+        png_media.is_some(),
+        "expected hayro-rasterized PNG in word/media/, entries: {:?}",
+        entries.keys().collect::<Vec<_>>()
+    );
+    let (_, png_bytes) = png_media.unwrap();
+    assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "valid PNG header");
+    assert_eq!(
+        doc_xml.matches("<w:drawing>").count(),
+        1,
+        "figure image must be embedded exactly once:\n{doc_xml}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_docx_only_mode_removes_pdf_and_derives_default_docx_name() {
+    let dir = std::env::temp_dir().join("hjfy_e2e_docx_only");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+
+    let tex = r#"\documentclass{article}
+\begin{document}
+\section{Only Docx}
+测试仅输出 DOCX 模式：$E = mc^2$。
+\end{document}
+"#;
+    fs::write(dir.join("only.tex"), tex).expect("write only.tex");
+
+    let out = Command::new(bin_path())
+        .current_dir(&dir)
+        .args([
+            "-halt-on-error",
+            "-interaction=nonstopmode",
+            "--hjfy-docx-only",
+            "only.tex",
+        ])
+        .output()
+        .expect("run hjfy-pdflatex --hjfy-docx-only");
+    assert!(
+        out.status.success(),
+        "only.tex failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let docx_path = dir.join("only.docx");
+    assert!(docx_path.is_file(), "expected derived only.docx");
+    assert!(dir.join("only.aux").is_file(), "expected only.aux preserved");
+    assert!(
+        !dir.join("only.pdf").exists(),
+        "--hjfy-docx-only must not leave only.pdf on disk"
+    );
+
+    let entries = read_zip_entries(&docx_path);
+    let doc_xml = String::from_utf8(entries["word/document.xml"].clone()).expect("utf8 doc xml");
+    assert!(doc_xml.contains("测试仅输出 DOCX 模式"), "{doc_xml}");
+    assert!(doc_xml.contains("<m:oMath>"), "{doc_xml}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_single_command_auto_multipass_and_auto_bibtex() {
+    let dir = std::env::temp_dir().join("hjfy_e2e_docx_auto_bibtex");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+
+    let bib = r#"@article{vaswani2017attention,
+  title={Attention Is All You Need},
+  author={Vaswani, Ashish and Shazeer, Noam},
+  journal={NeurIPS},
+  year={2017}
+}
+"#;
+    let tex = r#"\documentclass{article}
+\usepackage{hyperref}
+\begin{document}
+\section{Introduction}\label{sec:intro}
+As discussed in Section~\ref{sec:method}, Transformer~\cite{vaswani2017attention} changed NLP.
+
+\section{Method}\label{sec:method}
+Back to Section~\ref{sec:intro}.
+
+\bibliographystyle{plain}
+\bibliography{refs}
+\end{document}
+"#;
+    fs::write(dir.join("refs.bib"), bib).expect("write refs.bib");
+    fs::write(dir.join("auto.tex"), tex).expect("write auto.tex");
+
+    // Single invocation from a completely clean directory (no .aux, no .bbl)!
+    let out = Command::new(bin_path())
+        .current_dir(&dir)
+        .args([
+            "-halt-on-error",
+            "-interaction=nonstopmode",
+            "--hjfy-docx-only",
+            "auto.tex",
+        ])
+        .output()
+        .expect("run single-command hjfy-pdflatex --hjfy-docx-only");
+    assert!(
+        out.status.success(),
+        "auto.tex failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let docx_path = dir.join("auto.docx");
+    assert!(docx_path.is_file(), "expected auto.docx");
+    assert!(dir.join("auto.bbl").is_file(), "expected auto-generated auto.bbl");
+    assert!(!dir.join("auto.pdf").exists(), "expected auto.pdf removed in docx-only mode");
+
+    let entries = read_zip_entries(&docx_path);
+    let doc_xml = String::from_utf8(entries["word/document.xml"].clone()).expect("utf8 doc xml");
+    assert!(!doc_xml.contains("??"), "unresolved ref remaining:\n{doc_xml}");
+    assert!(!doc_xml.contains("[?]"), "unresolved cite remaining:\n{doc_xml}");
+    assert!(
+        doc_xml.contains("Attention is all you need"),
+        "bibliography missing:\n{doc_xml}"
+    );
+    assert!(
+        doc_xml.contains("w:anchor=\"cite_vaswani2017attention\"")
+            && doc_xml.contains("w:name=\"cite_vaswani2017attention\""),
+        "citation internal hyperlink + bookmark missing:\n{doc_xml}"
+    );
+    assert!(doc_xml.contains("w:anchor=\"section_2\""), "Section 2 ref missing:\n{doc_xml}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -33,8 +33,11 @@
     ((p) != -268435455L && (p) < himemmin && zmem[(p)].hh.b0 == 8 && zmem[(p)].hh.b1 == HJFY_CJK_WHATSIT_SUBTYPE)
 
 #define HJFY_NODE_CP(p)          ((uint32_t)zmem[(p) + 4].hh.v.LH)
-#define HJFY_NODE_FACE_ID(p)     ((uint16_t)(((uint32_t)zmem[(p) + 4].hh.v.RH) >> 17))
+#define HJFY_NODE_FACE_ID(p)     ((uint16_t)((((uint32_t)zmem[(p) + 4].hh.v.RH) >> 17) & 0xFFu))
 #define HJFY_NODE_FAKE_SLANT(p)  ((uint8_t)((((uint32_t)zmem[(p) + 4].hh.v.RH) >> 16) & 1u))
+#define HJFY_NODE_CJK_BOLD(p)    ((uint8_t)((((uint32_t)zmem[(p) + 4].hh.v.RH) >> 25) & 1u))
+#define HJFY_NODE_CJK_ITALIC(p)  ((uint8_t)((((uint32_t)zmem[(p) + 4].hh.v.RH) >> 26) & 1u))
+#define HJFY_NODE_CJK_MONO(p)    ((uint8_t)((((uint32_t)zmem[(p) + 4].hh.v.RH) >> 27) & 1u))
 #define HJFY_NODE_GID(p)         ((uint32_t)(((uint32_t)zmem[(p) + 4].hh.v.RH) & 0xFFFFu))
 #define HJFY_NODE_SCALED_SIZE(p) (zmem[(p) + 5].cint)
 
@@ -181,6 +184,19 @@ static inline halfword hjfy_make_cjk_node(uint32_t cp, scaled *out_fsize) {
         return -268435455L;
     }
 
+    uint32_t style_bits = 0;
+    if (strstr(nfss_ser, "b") != NULL || strstr(nfss_ser, "B") != NULL
+        || strstr(tfn, "bx") != NULL || strstr(tfn, "bf") != NULL) {
+        style_bits |= (1u << 25);
+    }
+    if (strcmp(nfss_shp, "it") == 0 || strcmp(nfss_shp, "sl") == 0 || shaped.fake_slant) {
+        style_bits |= (1u << 26);
+    }
+    if (strstr(nfss_fam, "tt") != NULL || strstr(nfss_fam, "TT") != NULL
+        || strstr(nfss_fam, "mono") != NULL || strstr(tfn, "tt") != NULL) {
+        style_bits |= (1u << 27);
+    }
+
     halfword p = getnode(HJFY_CJK_NODE_SIZE);
     zmem[p].hh.b0 = 8; /* whatsit_node */
     zmem[p].hh.b1 = HJFY_CJK_WHATSIT_SUBTYPE;
@@ -190,6 +206,7 @@ static inline halfword hjfy_make_cjk_node(uint32_t cp, scaled *out_fsize) {
     zmem[p + 3].cint = shaped.depth_sp;
     zmem[p + 4].hh.v.LH = (halfword)cp;
     zmem[p + 4].hh.v.RH = (halfword)(
+        style_bits |
         (((uint32_t)(shaped.face_id & 0xFFu)) << 17) |
         (((uint32_t)(shaped.fake_slant & 1u)) << 16) |
         (shaped.glyph_id & 0xFFFFu)
@@ -659,6 +676,1177 @@ static inline void hjfy_trace_sink(uint8_t sink_kind) {
         macro_chain,
         chain_len
     );
+}
+
+/* ============================================================================
+ * 8. Structured DOCX semantic IR capture (zero overhead when disabled).
+ * ========================================================================== */
+
+/* Dedicated zero-width whatsit_node (type=8) subtype for DOCX IR anchors.
+ *   word 0: type=8 (whatsit), subtype=61, link
+ *   word 1: cint = (integer)handle_id
+ *   word 2: cint = (integer)anchor_kind
+ */
+#define HJFY_DOCX_ANCHOR_SUBTYPE 61
+#define HJFY_DOCX_ANCHOR_SIZE    3
+
+#define HJFY_NODE_IS_DOCX_ANCHOR(p) \
+    ((p) != -268435455L && (p) < himemmin && zmem[(p)].hh.b0 == 8 && zmem[(p)].hh.b1 == HJFY_DOCX_ANCHOR_SUBTYPE)
+#define HJFY_DOCX_ANCHOR_HANDLE(p) ((uint32_t)zmem[(p) + 1].cint)
+#define HJFY_DOCX_ANCHOR_KIND(p)   ((uint8_t)zmem[(p) + 2].cint)
+
+#define HJFY_MAX_SCANNED_IMAGES 512
+
+typedef struct {
+    integer objnum;
+    uint8_t img_type;
+    int32_t page_num;
+    uint32_t docx_img_id;
+    char path[512];
+} HjfyScannedImageEntry;
+
+EXTERN HjfyScannedImageEntry hjfy_docx_images[HJFY_MAX_SCANNED_IMAGES];
+EXTERN size_t hjfy_docx_image_count;
+
+static inline halfword hjfy_docx_make_anchor_node(uint8_t kind, uint32_t handle_id) {
+    halfword p = getnode(HJFY_DOCX_ANCHOR_SIZE);
+    zmem[p].hh.b0 = 8; /* whatsit_node */
+    zmem[p].hh.b1 = HJFY_DOCX_ANCHOR_SUBTYPE;
+    zmem[p].hh.v.RH = -268435455L;
+    zmem[p + 1].cint = (integer)handle_id;
+    zmem[p + 2].cint = (integer)kind;
+    return p;
+}
+
+static inline void hjfy_docx_prepend_anchor(halfword list_head_holder, uint8_t kind, uint32_t handle_id) {
+    if (handle_id == 0) return;
+    halfword anchor = hjfy_docx_make_anchor_node(kind, handle_id);
+    zmem[anchor].hh.v.RH = zmem[list_head_holder].hh.v.RH;
+    zmem[list_head_holder].hh.v.RH = anchor;
+}
+
+static inline void hjfy_docx_append_anchor_to_list(halfword list_head_holder, uint8_t kind, uint32_t handle_id) {
+    if (handle_id == 0) return;
+    halfword anchor = hjfy_docx_make_anchor_node(kind, handle_id);
+    halfword p = list_head_holder;
+    while (zmem[p].hh.v.RH != -268435455L) {
+        p = zmem[p].hh.v.RH;
+    }
+    zmem[p].hh.v.RH = anchor;
+}
+
+/* Record scanned image path & page in scanimage() before flushstr(s). */
+static inline void hjfy_docx_record_scanned_image(integer objnum, strnumber s, integer page_num, integer img_idx) {
+    if (!hjfy_docx_enabled() || hjfy_docx_image_count >= HJFY_MAX_SCANNED_IMAGES) {
+        return;
+    }
+    poolpointer a = strstart[s];
+    poolpointer b = strstart[s + 1];
+    size_t len = (b > a) ? (size_t)(b - a) : 0;
+    if (len == 0) return;
+    HjfyScannedImageEntry *ent = &hjfy_docx_images[hjfy_docx_image_count++];
+    ent->objnum = objnum;
+    ent->page_num = (int32_t)(page_num > 0 ? page_num : 1);
+    ent->docx_img_id = 0;
+    if (ispdfimage(img_idx)) {
+        ent->img_type = 1;
+    } else if (ispngimage(img_idx)) {
+        ent->img_type = 2;
+    } else {
+        ent->img_type = 3; /* JPG or auto-detected by magic bytes in Rust */
+    }
+    if (len >= sizeof(ent->path)) len = sizeof(ent->path) - 1;
+    for (size_t i = 0; i < len; ++i) {
+        ent->path[i] = (char)strpool[a + (poolpointer)i];
+    }
+    ent->path[len] = '\0';
+}
+
+static inline HjfyScannedImageEntry *hjfy_docx_find_scanned_image(integer objnum) {
+    for (size_t i = hjfy_docx_image_count; i > 0; --i) {
+        if (hjfy_docx_images[i - 1].objnum == objnum) {
+            return &hjfy_docx_images[i - 1];
+        }
+    }
+    return NULL;
+}
+
+static inline uint32_t hjfy_docx_get_or_register_image(integer objnum, scaled w, scaled h) {
+    HjfyScannedImageEntry *ent = hjfy_docx_find_scanned_image(objnum);
+    if (ent == NULL) return 0;
+    if (ent->docx_img_id != 0) return ent->docx_img_id;
+    ent->docx_img_id = hjfy_docx_register_image(
+        ent->path,
+        strlen(ent->path),
+        ent->img_type,
+        ent->page_num,
+        w,
+        h
+    );
+    return ent->docx_img_id;
+}
+
+/* Read token list bytes (used for pdf_start_link URI / pdf_dest name). */
+static inline size_t hjfy_docx_read_token_list(halfword tok_list, char *out, size_t cap) {
+    out[0] = '\0';
+    if (tok_list == -268435455L || cap < 2) return 0;
+    halfword p = zmem[tok_list].hh.v.RH; /* skip refcount */
+    size_t pos = 0;
+    while (p != -268435455L && pos + 1 < cap) {
+        halfword t = zmem[p].hh.v.LH;
+        if (t > 0 && t < 4095) {
+            unsigned char ch = (unsigned char)(t % 256);
+            if (ch >= 32 && ch < 127) {
+                out[pos++] = (char)ch;
+            }
+        }
+        p = zmem[p].hh.v.RH;
+    }
+    out[pos] = '\0';
+    return pos;
+}
+
+/* Collect semantic macro names on inputstack (including @-kernel macros like @sect, @maketitle). */
+static inline int hjfy_docx_append_sem_cs(halfword cs, char *buf, size_t *pos, size_t cap) {
+    if (cs < 514 || cs > eqtbtop || (cs >= 26627 && cs <= 30192) || (cs >= 15526 && cs < 17626)) {
+        return 0;
+    }
+    strnumber s = hash[cs].v.RH;
+    if (s <= 0 || s >= strptr) return 0;
+    poolpointer a = strstart[s];
+    poolpointer b = strstart[s + 1];
+    if (b <= a) return 0;
+    size_t nlen = (size_t)(b - a);
+    if (nlen == 0 || nlen > 48) return 0;
+    if (nlen > 5 && strpool[a + (poolpointer)(nlen - 5)] == ' '
+        && strpool[a + (poolpointer)(nlen - 4)] == 'c'
+        && strpool[a + (poolpointer)(nlen - 3)] == 'o'
+        && strpool[a + (poolpointer)(nlen - 2)] == 'd'
+        && strpool[a + (poolpointer)(nlen - 1)] == 'e') {
+        nlen -= 5;
+    } else if (nlen > 1 && strpool[a + (poolpointer)(nlen - 1)] == ' ') {
+        nlen -= 1;
+    }
+    if (nlen == 0 || nlen > 40) return 0;
+    for (size_t i = 0; i < nlen; ++i) {
+        unsigned char c = (unsigned char)strpool[a + (poolpointer)i];
+        int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '@' || (c == '*' && i + 1 == nlen);
+        if (!ok) return 0;
+    }
+    size_t need = (*pos > 0 ? 1 : 0) + nlen;
+    if (*pos + need >= cap) return 0;
+    if (*pos > 0) buf[(*pos)++] = '|';
+    for (size_t i = 0; i < nlen; ++i) {
+        buf[(*pos)++] = (char)strpool[a + (poolpointer)i];
+    }
+    buf[*pos] = '\0';
+    return 1;
+}
+
+static inline size_t hjfy_docx_collect_semantic_macros(char *buf, size_t cap) {
+    buf[0] = '\0';
+    size_t pos = 0;
+    int added = 0;
+    for (integer k = inputptr - 1; k >= 0 && added < 16; --k) {
+        if (inputstack[k].statefield == 0 && inputstack[k].indexfield == 5) {
+            if (hjfy_docx_append_sem_cs(inputstack[k].namefield, buf, &pos, cap)) {
+                added++;
+            }
+        }
+    }
+    if (added < 16 && curinput.statefield == 0 && curinput.indexfield == 5) {
+        hjfy_docx_append_sem_cs(curinput.namefield, buf, &pos, cap);
+    }
+    return pos;
+}
+
+static inline uint8_t hjfy_docx_read_list_depth(void) {
+    boolean saved_no_new = nonewcontrolsequence;
+    nonewcontrolsequence = true;
+    const char *name = "@listdepth";
+    size_t nlen = 10;
+    integer start = last + 1;
+    uint8_t depth = 1;
+    if (start + (integer)nlen < bufsize) {
+        for (size_t i = 0; i < nlen; ++i) {
+            buffer[start + (integer)i] = (ASCIIcode)(unsigned char)name[i];
+        }
+        halfword cs = idlookup(start, (integer)nlen);
+        if (cs != 0 && cs != 15524) {
+            quarterword cmd = zeqtb[cs].hh.b0;
+            if (cmd == 89) { /* char_given / countdef_token? Actually countdef is assign_int (73) */
+                integer val = zeqtb[cs].hh.v.RH;
+                if (val >= 1 && val <= 6) depth = (uint8_t)val;
+            } else if (cmd == 73) {
+                integer val = zeqtb[zeqtb[cs].hh.v.RH].cint;
+                if (val >= 1 && val <= 6) depth = (uint8_t)val;
+            }
+        }
+    }
+    nonewcontrolsequence = saved_no_new;
+    return depth;
+}
+
+/* Extract UTF-8 plain text from a box (used for \text{...}, CJK math sub_box, and \eqno). */
+static inline void hjfy_docx_append_utf8_buf(uint32_t cp, char *buf, size_t *pos, size_t cap) {
+    if (cp < 0x80) {
+        if (*pos + 1 < cap) buf[(*pos)++] = (char)cp;
+    } else if (cp < 0x800) {
+        if (*pos + 2 < cap) {
+            buf[(*pos)++] = (char)(0xC0 | (cp >> 6));
+            buf[(*pos)++] = (char)(0x80 | (cp & 0x3F));
+        }
+    } else if (cp < 0x10000) {
+        if (*pos + 3 < cap) {
+            buf[(*pos)++] = (char)(0xE0 | (cp >> 12));
+            buf[(*pos)++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            buf[(*pos)++] = (char)(0x80 | (cp & 0x3F));
+        }
+    } else if (cp <= 0x10FFFF) {
+        if (*pos + 4 < cap) {
+            buf[(*pos)++] = (char)(0xF0 | (cp >> 18));
+            buf[(*pos)++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+            buf[(*pos)++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            buf[(*pos)++] = (char)(0x80 | (cp & 0x3F));
+        }
+    }
+    buf[*pos] = '\0';
+}
+
+static inline void hjfy_docx_extract_box_text_rec(halfword p, char *buf, size_t *pos, size_t cap, int depth) {
+    if (depth > 12) return;
+    while (p != -268435455L && *pos + 4 < cap) {
+        if (p >= himemmin) {
+            uint32_t ch = (uint32_t)zmem[p].hh.b1;
+            if (ch >= 0x20 && ch <= 0x7E) {
+                hjfy_docx_append_utf8_buf(ch, buf, pos, cap);
+            }
+        } else {
+            quarterword t = zmem[p].hh.b0;
+            if (t == 0 || t == 1 || t == 13) {
+                hjfy_docx_extract_box_text_rec(zmem[p + 5].hh.v.RH, buf, pos, cap, depth + 1);
+            } else if (t == 6) { /* ligature_node */
+                hjfy_docx_extract_box_text_rec(zmem[p + 1].hh.v.RH, buf, pos, cap, depth + 1);
+            } else if (HJFY_NODE_IS_CJK(p)) {
+                hjfy_docx_append_utf8_buf(HJFY_NODE_CP(p), buf, pos, cap);
+            } else if (t == 10) { /* glue_node */
+                halfword spec = zmem[p + 1].hh.v.LH;
+                if (spec != -268435455L && zmem[spec + 1].cint > 65536 && *pos > 0 && buf[*pos - 1] != ' ') {
+                    hjfy_docx_append_utf8_buf(' ', buf, pos, cap);
+                }
+            }
+        }
+        p = zmem[p].hh.v.RH;
+    }
+}
+
+/* Forward declaration for math field walker */
+static inline void hjfy_docx_walk_mlist(uint32_t math_id, halfword q, smallnumber style, int depth);
+
+static inline void hjfy_docx_emit_math_char_field(uint32_t math_id, halfword field_addr, uint8_t noad_type, smallnumber style) {
+    uint8_t fam = (uint8_t)zmem[field_addr].hh.b0;
+    uint8_t code = (uint8_t)zmem[field_addr].hh.b1;
+    smallnumber cur_sz = (style < 4) ? 0 : (smallnumber)(16 * ((style - 2) / 2));
+    internalfontnumber f = zeqtb[27693 + (integer)fam + (integer)cur_sz].hh.v.RH;
+    if (f <= 0) {
+        f = zeqtb[27693 + (integer)fam].hh.v.RH;
+    }
+    char tfn[64];
+    hjfy_read_tex_font_name(f, tfn, sizeof(tfn));
+    hjfy_docx_math_push_op(
+        math_id,
+        HJFY_MATH_OP_SYMBOL,
+        (uint32_t)code,
+        (((uint32_t)noad_type) << 8) | (uint32_t)fam,
+        tfn,
+        strlen(tfn)
+    );
+}
+
+/* Find the first TABLE_START anchor inside a box subtree (e.g. \begin{aligned}/\begin{pmatrix}). */
+static inline uint32_t hjfy_docx_find_table_anchor(halfword p, int depth) {
+    if (depth > 16) return 0;
+    while (p != -268435455L) {
+        if (p < himemmin) {
+            if (HJFY_NODE_IS_DOCX_ANCHOR(p) && HJFY_DOCX_ANCHOR_KIND(p) == HJFY_DOCX_ANCHOR_TABLE_START) {
+                return HJFY_DOCX_ANCHOR_HANDLE(p);
+            }
+            quarterword t = zmem[p].hh.b0;
+            if (t == 0 || t == 1) {
+                uint32_t found = hjfy_docx_find_table_anchor(zmem[p + 5].hh.v.RH, depth + 1);
+                if (found != 0) return found;
+            }
+        }
+        p = zmem[p].hh.v.RH;
+    }
+    return 0;
+}
+
+static inline void hjfy_docx_walk_math_field(uint32_t math_id, halfword field_addr, uint8_t noad_type, smallnumber style, int depth) {
+    if (depth > 24) return;
+    halfword mtype = zmem[field_addr].hh.v.RH;
+    if (mtype == 1 || mtype == 4) { /* math_char / math_text_char */
+        hjfy_docx_emit_math_char_field(math_id, field_addr, noad_type, style);
+    } else if (mtype == 2) { /* sub_box */
+        halfword box = zmem[field_addr].hh.v.LH;
+        if (box != -268435455L && box < himemmin) {
+            uint32_t nested_tbl = hjfy_docx_find_table_anchor(zmem[box + 5].hh.v.RH, 0);
+            if (nested_tbl != 0) {
+                hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_TABLE_REF, nested_tbl, 0, NULL, 0);
+            } else {
+                char txt[512];
+                txt[0] = '\0';
+                size_t pos = 0;
+                hjfy_docx_extract_box_text_rec(zmem[box + 5].hh.v.RH, txt, &pos, sizeof(txt), 0);
+                if (pos > 0) {
+                    hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_TEXT, 0, 0, txt, pos);
+                }
+            }
+        }
+    } else if (mtype == 3) { /* sub_mlist */
+        halfword sub = zmem[field_addr].hh.v.LH;
+        if (sub != -268435455L) {
+            hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_GROUP_START, 0, 0, NULL, 0);
+            hjfy_docx_walk_mlist(math_id, sub, style, depth + 1);
+            hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_GROUP_END, 0, 0, NULL, 0);
+        }
+    }
+}
+
+static inline void hjfy_docx_walk_noad_scripts(uint32_t math_id, halfword q, smallnumber style, int depth) {
+    smallnumber script_style = (style < 4) ? 4 : 6;
+    if (zmem[q + 3].hh.v.RH != 0) { /* subscr */
+        hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_SUB_START, 0, 0, NULL, 0);
+        hjfy_docx_walk_math_field(math_id, q + 3, 16, script_style, depth + 1);
+        hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_SUB_END, 0, 0, NULL, 0);
+    }
+    if (zmem[q + 2].hh.v.RH != 0) { /* supscr */
+        hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_SUP_START, 0, 0, NULL, 0);
+        hjfy_docx_walk_math_field(math_id, q + 2, 16, script_style, depth + 1);
+        hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_SUP_END, 0, 0, NULL, 0);
+    }
+}
+
+static inline void hjfy_docx_walk_mlist(uint32_t math_id, halfword q, smallnumber style, int depth) {
+    if (depth > 24) return;
+    while (q != -268435455L) {
+        if (q >= himemmin) break;
+        quarterword t = zmem[q].hh.b0;
+        switch (t) {
+        case 14: /* style_node */
+            style = zmem[q].hh.b1;
+            break;
+        case 15: { /* choice_node */
+            halfword branch = -268435455L;
+            switch (style / 2) {
+            case 0: branch = zmem[q + 1].hh.v.LH; break;
+            case 1: branch = zmem[q + 1].hh.v.RH; break;
+            case 2: branch = zmem[q + 2].hh.v.LH; break;
+            default: branch = zmem[q + 2].hh.v.RH; break;
+            }
+            if (branch != -268435455L) {
+                hjfy_docx_walk_mlist(math_id, branch, style, depth + 1);
+            }
+            break;
+        }
+        case 16: /* ord_noad */
+        case 17: /* op_noad */
+        case 18: /* bin_noad */
+        case 19: /* rel_noad */
+        case 20: /* open_noad */
+        case 21: /* close_noad */
+        case 22: /* punct_noad */
+        case 23: /* inner_noad */
+            if (t == 17) {
+                hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_OP_LIMITS, (uint32_t)zmem[q].hh.b1, 0, NULL, 0);
+            }
+            hjfy_docx_walk_math_field(math_id, q + 1, t, style, depth + 1);
+            hjfy_docx_walk_noad_scripts(math_id, q, style, depth);
+            break;
+        case 24: /* radical_noad */
+            hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_RADICAL_START, 0, 0, NULL, 0);
+            hjfy_docx_walk_math_field(math_id, q + 1, 16, style, depth + 1);
+            hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_RADICAL_END, 0, 0, NULL, 0);
+            hjfy_docx_walk_noad_scripts(math_id, q, style, depth);
+            break;
+        case 25: { /* fraction_noad: q+1=thickness, q+2=num, q+3=den, q+4=left_delim, q+5=right_delim */
+            scaled thick = zmem[q + 1].cint;
+            hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_FRAC_START, (thick == 0) ? 0u : 1u, 0, NULL, 0);
+            uint8_t lfam = (uint8_t)zmem[q + 4].qqqq.b0;
+            uint8_t lcode = (uint8_t)zmem[q + 4].qqqq.b1;
+            uint8_t rfam = (uint8_t)zmem[q + 5].qqqq.b0;
+            uint8_t rcode = (uint8_t)zmem[q + 5].qqqq.b1;
+            if (lcode != 0 || lfam != 0 || rcode != 0 || rfam != 0) {
+                char ltfn[64], rtfn[64], combined[136];
+                hjfy_read_tex_font_name(zeqtb[27693 + (integer)lfam].hh.v.RH, ltfn, sizeof(ltfn));
+                hjfy_read_tex_font_name(zeqtb[27693 + (integer)rfam].hh.v.RH, rtfn, sizeof(rtfn));
+                snprintf(combined, sizeof(combined), "%s|%s", ltfn, rtfn);
+                hjfy_docx_math_push_op(
+                    math_id,
+                    HJFY_MATH_OP_FRAC_DELIMS,
+                    (((uint32_t)lfam) << 8) | (uint32_t)lcode,
+                    (((uint32_t)rfam) << 8) | (uint32_t)rcode,
+                    combined,
+                    strlen(combined)
+                );
+            }
+            hjfy_docx_walk_math_field(math_id, q + 2, 16, style, depth + 1);
+            hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_FRAC_DEN, 0, 0, NULL, 0);
+            hjfy_docx_walk_math_field(math_id, q + 3, 16, style, depth + 1);
+            hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_FRAC_END, 0, 0, NULL, 0);
+            break;
+        }
+        case 26: /* under_noad */
+            hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_UNDER_START, 0, 0, NULL, 0);
+            hjfy_docx_walk_math_field(math_id, q + 1, 16, style, depth + 1);
+            hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_UNDER_END, 0, 0, NULL, 0);
+            hjfy_docx_walk_noad_scripts(math_id, q, style, depth);
+            break;
+        case 27: /* over_noad */
+            hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_OVER_START, 0, 0, NULL, 0);
+            hjfy_docx_walk_math_field(math_id, q + 1, 16, style, depth + 1);
+            hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_OVER_END, 0, 0, NULL, 0);
+            hjfy_docx_walk_noad_scripts(math_id, q, style, depth);
+            break;
+        case 28: { /* accent_noad: q+4 = accent_chr (b0=fam, b1=code) */
+            uint8_t afam = (uint8_t)zmem[q + 4].hh.b0;
+            uint8_t acode = (uint8_t)zmem[q + 4].hh.b1;
+            char atfn[64];
+            hjfy_read_tex_font_name(zeqtb[27693 + (integer)afam].hh.v.RH, atfn, sizeof(atfn));
+            hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_ACCENT_START, (uint32_t)acode, (uint32_t)afam, atfn, strlen(atfn));
+            hjfy_docx_walk_math_field(math_id, q + 1, 16, style, depth + 1);
+            hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_ACCENT_END, 0, 0, NULL, 0);
+            hjfy_docx_walk_noad_scripts(math_id, q, style, depth);
+            break;
+        }
+        case 29: /* vcenter_noad (often wraps \halign matrix/cases) */
+            hjfy_docx_walk_math_field(math_id, q + 1, 16, style, depth + 1);
+            hjfy_docx_walk_noad_scripts(math_id, q, style, depth);
+            break;
+        case 30: { /* left_noad: delimiter in q+1 (qqqq.b0=small_fam, b1=small_char) */
+            uint8_t dfam = (uint8_t)zmem[q + 1].qqqq.b0;
+            uint8_t dcode = (uint8_t)zmem[q + 1].qqqq.b1;
+            char dtfn[64];
+            hjfy_read_tex_font_name(zeqtb[27693 + (integer)dfam].hh.v.RH, dtfn, sizeof(dtfn));
+            hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_LEFT_DELIM, (uint32_t)dcode, (uint32_t)dfam, dtfn, strlen(dtfn));
+            break;
+        }
+        case 31: { /* right_noad */
+            uint8_t dfam = (uint8_t)zmem[q + 1].qqqq.b0;
+            uint8_t dcode = (uint8_t)zmem[q + 1].qqqq.b1;
+            char dtfn[64];
+            hjfy_read_tex_font_name(zeqtb[27693 + (integer)dfam].hh.v.RH, dtfn, sizeof(dtfn));
+            hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_RIGHT_DELIM, (uint32_t)dcode, (uint32_t)dfam, dtfn, strlen(dtfn));
+            break;
+        }
+        default:
+            break;
+        }
+        q = zmem[q].hh.v.RH;
+    }
+}
+
+/* Check whether a box tree contains a DOCX layout anchor (PAR / TABLE / IMAGE).
+ * Used to skip LaTeX's `$\vcenter{...}$` wrappers around tabular, minipage, parbox, \author. */
+static inline int hjfy_docx_box_has_layout_anchor(halfword p, int depth) {
+    if (depth > 16) return 0;
+    while (p != -268435455L) {
+        if (p < himemmin) {
+            if (HJFY_NODE_IS_DOCX_ANCHOR(p)) {
+                uint8_t k = HJFY_DOCX_ANCHOR_KIND(p);
+                if (k == HJFY_DOCX_ANCHOR_PAR || k == HJFY_DOCX_ANCHOR_TABLE_START || k == HJFY_DOCX_ANCHOR_IMAGE) {
+                    return 1;
+                }
+            }
+            quarterword t = zmem[p].hh.b0;
+            if (t == 8 && zmem[p].hh.b1 == 14) {
+                return 1;
+            }
+            if ((t == 0 || t == 1) && hjfy_docx_box_has_layout_anchor(zmem[p + 5].hh.v.RH, depth + 1)) {
+                return 1;
+            }
+        }
+        p = zmem[p].hh.v.RH;
+    }
+    return 0;
+}
+
+static inline int hjfy_docx_mlist_is_layout_wrapper(halfword q) {
+    int saw_layout = 0;
+    int saw_math = 0;
+    while (q != -268435455L) {
+        if (q < himemmin) {
+            quarterword t = zmem[q].hh.b0;
+            if ((t == 16 || t == 29) && zmem[q + 1].hh.v.RH == 2) {
+                halfword box = zmem[q + 1].hh.v.LH;
+                if (box != -268435455L && box < himemmin
+                    && hjfy_docx_box_has_layout_anchor(zmem[box + 5].hh.v.RH, 0)) {
+                    saw_layout = 1;
+                } else {
+                    saw_math = 1;
+                }
+            } else if (t >= 16 && t <= 31) {
+                saw_math = 1;
+            }
+        }
+        q = zmem[q].hh.v.RH;
+    }
+    return saw_layout && !saw_math;
+}
+
+/* Capture an intact noad list right before mlisttohlist() destroys it. */
+static inline uint32_t hjfy_docx_capture_mlist(halfword mlist, smallnumber style, uint8_t is_display, halfword eqno_box) {
+    if (!hjfy_docx_enabled() || outputactive || mlist == -268435455L) {
+        return 0;
+    }
+    if (!is_display && hjfy_docx_mlist_is_layout_wrapper(mlist)) {
+        return 0;
+    }
+    uint32_t math_id = hjfy_docx_math_begin(is_display);
+    if (math_id == 0) return 0;
+    hjfy_docx_walk_mlist(math_id, mlist, style, 0);
+    if (eqno_box != -268435455L && eqno_box < himemmin) {
+        char eqtxt[128];
+        eqtxt[0] = '\0';
+        size_t pos = 0;
+        hjfy_docx_extract_box_text_rec(zmem[eqno_box + 5].hh.v.RH, eqtxt, &pos, sizeof(eqtxt), 0);
+        if (pos > 0) {
+            hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_EQNO, 0, 0, eqtxt, pos);
+        }
+    }
+    hjfy_docx_math_end(math_id);
+    return math_id;
+}
+
+/* Collect footnote paragraph anchor IDs inside an insert_node vertical list. */
+static inline void hjfy_docx_collect_anchors_in_list(halfword p, uint32_t *out_ids, size_t *out_cnt, size_t max_cnt, int *has_non_par, int depth) {
+    if (depth > 16) return;
+    while (p != -268435455L) {
+        if (p < himemmin) {
+            if (HJFY_NODE_IS_DOCX_ANCHOR(p)) {
+                uint8_t k = HJFY_DOCX_ANCHOR_KIND(p);
+                uint32_t h = HJFY_DOCX_ANCHOR_HANDLE(p);
+                if (k == HJFY_DOCX_ANCHOR_PAR && *out_cnt < max_cnt) {
+                    out_ids[(*out_cnt)++] = h;
+                } else if (k == HJFY_DOCX_ANCHOR_TABLE_START || k == HJFY_DOCX_ANCHOR_IMAGE) {
+                    if (has_non_par) *has_non_par = 1;
+                }
+            } else {
+                quarterword t = zmem[p].hh.b0;
+                if (t == 0 || t == 1) {
+                    hjfy_docx_collect_anchors_in_list(zmem[p + 5].hh.v.RH, out_ids, out_cnt, max_cnt, has_non_par, depth + 1);
+                }
+            }
+        }
+        p = zmem[p].hh.v.RH;
+    }
+}
+
+/* Extract the first single character node from a tiny hlist (for \oalign accent stacks like \c{C}, \c{c}). */
+static inline int hjfy_docx_extract_single_char_in_hlist(halfword p, internalfontnumber *out_f, uint32_t *out_ch) {
+    int count = 0;
+    while (p != -268435455L) {
+        if (p >= himemmin) {
+            if (count == 0) {
+                *out_f = (internalfontnumber)zmem[p].hh.b0;
+                *out_ch = (uint32_t)zmem[p].hh.b1;
+            }
+            count++;
+            if (count > 1) return 0;
+        } else {
+            quarterword t = zmem[p].hh.b0;
+            if (t == 0) {
+                if (!hjfy_docx_extract_single_char_in_hlist(zmem[p + 5].hh.v.RH, out_f, out_ch)) {
+                    return 0;
+                }
+                count++;
+                if (count > 1) return 0;
+            } else if (t == 1 || t == 2 || t == 8) {
+                return 0;
+            }
+        }
+        p = zmem[p].hh.v.RH;
+    }
+    return count == 1;
+}
+
+/* Try to decode an inline \oalign vlist_node (e.g. \c{C} = row1:'C', row2:cedilla 0x18) into par_id. */
+static inline int hjfy_docx_try_emit_oalign_accent(uint32_t par_id, halfword vlist_head) {
+    internalfontnumber f1 = 0, f2 = 0;
+    uint32_t c1 = 0, c2 = 0;
+    int rows = 0;
+    halfword p = vlist_head;
+    while (p != -268435455L) {
+        if (p < himemmin) {
+            quarterword t = zmem[p].hh.b0;
+            if (t == 0) { /* hlist_node row */
+                internalfontnumber rf = 0;
+                uint32_t rc = 0;
+                if (!hjfy_docx_extract_single_char_in_hlist(zmem[p + 5].hh.v.RH, &rf, &rc)) {
+                    return 0;
+                }
+                if (rows == 0) { f1 = rf; c1 = rc; }
+                else if (rows == 1) { f2 = rf; c2 = rc; }
+                rows++;
+                if (rows > 2) return 0;
+            } else if (t == 1 || t == 2 || t == 8) {
+                return 0;
+            }
+        }
+        p = zmem[p].hh.v.RH;
+    }
+    if (rows == 2 && c1 >= 0x20 && c1 < 0x7F && (c2 == 0x18 || c2 == 0x0B || c2 == 0x16 || c2 == 0x09 || c2 == 0x5F || c2 == 0x0A)) {
+        char tfn1[64], tfn2[64];
+        hjfy_read_tex_font_name(f1, tfn1, sizeof(tfn1));
+        hjfy_read_tex_font_name(f2, tfn2, sizeof(tfn2));
+        scaled fsize1 = (f1 > 0) ? fontsize[f1] : (10 * 65536);
+        scaled fsize2 = (f2 > 0) ? fontsize[f2] : fsize1;
+        /* Emit accent first, then base char so tex_encoding::compose_tex_accent builds Ç/ç/ş */
+        hjfy_docx_par_push_char(par_id, c2, 0, tfn2, "", "", "", fsize2);
+        hjfy_docx_par_push_char(par_id, c1, 0, tfn1, "", "", "", fsize1);
+        return 1;
+    }
+    return 0;
+}
+
+/* Walk an unbroken horizontal list and push inline runs/math/images/links/footnotes to `par_id`. */
+static inline void hjfy_docx_walk_hlist_nodes(
+    uint32_t par_id,
+    halfword p,
+    const char *nfss_fam,
+    const char *nfss_ser,
+    const char *nfss_shp,
+    int *in_inline_math,
+    scaled enclosing_w,
+    scaled enclosing_h,
+    int depth
+) {
+    if (depth > 16) return;
+    while (p != -268435455L) {
+        if (p >= himemmin) {
+            if (!*in_inline_math) {
+                internalfontnumber f = (internalfontnumber)zmem[p].hh.b0;
+                uint32_t ch = (uint32_t)zmem[p].hh.b1;
+                char tfn[64];
+                hjfy_read_tex_font_name(f, tfn, sizeof(tfn));
+                scaled fsize = (f > 0) ? fontsize[f] : (10 * 65536);
+                hjfy_docx_par_push_char(par_id, ch, 0, tfn, "", "", "", fsize);
+            }
+        } else {
+            quarterword t = zmem[p].hh.b0;
+            if (t == 9) { /* math_node: b1=0 math_on, b1=1 math_off */
+                if (zmem[p].hh.b1 == 0) {
+                    *in_inline_math += 1;
+                } else if (zmem[p].hh.b1 == 1 && *in_inline_math > 0) {
+                    *in_inline_math -= 1;
+                }
+            } else if (HJFY_NODE_IS_DOCX_ANCHOR(p)) {
+                uint8_t kind = HJFY_DOCX_ANCHOR_KIND(p);
+                uint32_t hid = HJFY_DOCX_ANCHOR_HANDLE(p);
+                if (kind == HJFY_DOCX_ANCHOR_MATH) {
+                    hjfy_docx_par_push_math_ref(par_id, hid, 0);
+                } else if (kind == HJFY_DOCX_ANCHOR_IMAGE) {
+                    hjfy_docx_par_push_image_ref(par_id, hid);
+                }
+            } else if (*in_inline_math) {
+                /* Skip flattened glyphs/rules between math_on and math_off */
+            } else if (HJFY_NODE_IS_CJK(p)) {
+                uint32_t cp = HJFY_NODE_CP(p);
+                /* Restore nominal TeX font size from the 0.92x PDF optical scale */
+                scaled fsize = (scaled)(((int64_t)HJFY_NODE_SCALED_SIZE(p) * 100 + 46) / 92);
+                const char *cjk_fam = HJFY_NODE_CJK_MONO(p) ? "tt" : "";
+                const char *cjk_ser = HJFY_NODE_CJK_BOLD(p) ? "bx" : "";
+                const char *cjk_shp = HJFY_NODE_CJK_ITALIC(p) ? "it" : "";
+                hjfy_docx_par_push_char(par_id, cp, 1, "", cjk_fam, cjk_ser, cjk_shp, fsize);
+            } else if (t == 6) { /* ligature_node: emit resolved ligature glyph (--- -> —, fi -> fi) */
+                internalfontnumber f = (internalfontnumber)zmem[p + 1].hh.b0;
+                uint32_t ch = (uint32_t)zmem[p + 1].hh.b1;
+                char tfn[64];
+                hjfy_read_tex_font_name(f, tfn, sizeof(tfn));
+                scaled fsize = (f > 0) ? fontsize[f] : (10 * 65536);
+                hjfy_docx_par_push_char(par_id, ch, 0, tfn, "", "", "", fsize);
+            } else if (t == 10) { /* glue_node */
+                halfword spec = zmem[p + 1].hh.v.LH;
+                if (spec != -268435455L && zmem[spec + 1].cint >= 65536) { /* >= 1.0pt (covers 7-8pt footnote/bib spaces) */
+                    hjfy_docx_par_push_space(par_id);
+                }
+            } else if (t == 0) { /* nested hlist_node (e.g. \mbox, accent box, \Gscale@box) */
+                halfword inner = zmem[p + 5].hh.v.RH;
+                if (inner != -268435455L) {
+                    scaled bw = zmem[p + 1].cint;
+                    scaled bh = zmem[p + 3].cint + zmem[p + 2].cint;
+                    scaled next_w = enclosing_w;
+                    scaled next_h = enclosing_h;
+                    /* graphicx \Gscale@box wraps \rlap{\pdfrefximage} (0pt) inside an \hbox of the
+                     * exact target scaled width (> 36pt); preserve that positive enclosing width. */
+                    if (bw > 36 * 65536 && (next_w <= 0 || bw < next_w)) {
+                        next_w = bw;
+                        next_h = bh;
+                    }
+                    hjfy_docx_walk_hlist_nodes(par_id, inner, nfss_fam, nfss_ser, nfss_shp, in_inline_math, next_w, next_h, depth + 1);
+                }
+            } else if (t == 1) { /* inline vlist_node (e.g. \oalign for \c{C}/\c{c}) */
+                halfword inner = zmem[p + 5].hh.v.RH;
+                if (inner != -268435455L) {
+                    hjfy_docx_try_emit_oalign_accent(par_id, inner);
+                }
+            } else if (t == 3) { /* insert_node: \footnote{...} */
+                uint32_t fn_pars[32];
+                size_t fn_cnt = 0;
+                int has_non_par = 0;
+                hjfy_docx_collect_anchors_in_list(zmem[p + 4].hh.v.LH, fn_pars, &fn_cnt, 32, &has_non_par, 0);
+                if (fn_cnt > 0 && !has_non_par) {
+                    uint32_t fn_id = hjfy_docx_register_footnote(fn_pars, fn_cnt);
+                    if (fn_id != 0) {
+                        hjfy_docx_par_push_footnote_ref(par_id, fn_id);
+                    }
+                }
+            } else if (t == 8) { /* other whatsit_node */
+                quarterword sub = zmem[p].hh.b1;
+                if (sub == 14) { /* pdf_refximage_node */
+                    integer objnum = zmem[p + 4].hh.v.LH;
+                    scaled w = zmem[p + 1].cint;
+                    scaled h = zmem[p + 3].cint + zmem[p + 2].cint;
+                    if (enclosing_w > 0 && enclosing_w < w) {
+                        w = enclosing_w;
+                        if (enclosing_h > 0) h = enclosing_h;
+                    }
+                    uint32_t img_id = hjfy_docx_get_or_register_image(objnum, w, h);
+                    if (img_id != 0) {
+                        hjfy_docx_par_push_image_ref(par_id, img_id);
+                    }
+                } else if (sub == 16) { /* pdf_start_link_node */
+                    halfword act = zmem[p + 5].hh.v.RH;
+                    if (act != -268435455L && act < himemmin) {
+                        quarterword atype = zmem[act].hh.b0;
+                        char raw_act[512];
+                        if (atype == 3) { /* user action -> extract /URI(...) */
+                            size_t n = hjfy_docx_read_token_list(zmem[act + 2].hh.v.LH, raw_act, sizeof(raw_act));
+                            if (n > 0) {
+                                const char *uri_p = strstr(raw_act, "/URI(");
+                                if (!uri_p) uri_p = strstr(raw_act, "/URI (");
+                                if (uri_p) {
+                                    const char *start = strchr(uri_p, '(');
+                                    const char *end = start ? strchr(start + 1, ')') : NULL;
+                                    if (start && end && end > start + 1) {
+                                        hjfy_docx_par_push_link_start(par_id, start + 1, (size_t)(end - start - 1), 1);
+                                    }
+                                }
+                            }
+                        } else if (atype == 1 && (zmem[act].hh.b1 % 2) == 1) { /* named internal goto */
+                            size_t n = hjfy_docx_read_token_list(zmem[act].hh.v.RH, raw_act, sizeof(raw_act));
+                            if (n > 0) {
+                                hjfy_docx_par_push_link_start(par_id, raw_act, n, 0);
+                            }
+                        }
+                    }
+                } else if (sub == 17) { /* pdf_end_link_node */
+                    hjfy_docx_par_push_link_end(par_id);
+                } else if (sub == 19) { /* pdf_dest_node */
+                    if (zmem[p + 5].hh.b1 > 0) {
+                        char dname[256];
+                        size_t n = hjfy_docx_read_token_list(zmem[p + 5].hh.v.RH, dname, sizeof(dname));
+                        if (n > 0) {
+                            hjfy_docx_par_push_dest(par_id, dname, n);
+                        }
+                    }
+                }
+            }
+        }
+        p = zmem[p].hh.v.RH;
+    }
+}
+
+/* Capture the current horizontal paragraph right before linebreak() runs. */
+static inline void hjfy_docx_capture_current_par(void) {
+    if (!hjfy_docx_enabled() || outputactive) return;
+    if (curlist.headfield == curlist.tailfield) return;
+
+    char env_name[64], macro_chain[256];
+    char nfss_fam[32], nfss_ser[32], nfss_shp[32];
+    hjfy_read_nfss_macro("@currenvir", env_name, sizeof(env_name));
+    size_t chain_len = hjfy_docx_collect_semantic_macros(macro_chain, sizeof(macro_chain));
+    hjfy_read_nfss_macro("f@family", nfss_fam, sizeof(nfss_fam));
+    hjfy_read_nfss_macro("f@series", nfss_ser, sizeof(nfss_ser));
+    hjfy_read_nfss_macro("f@shape", nfss_shp, sizeof(nfss_shp));
+
+    internalfontnumber f = zeqtb[27689].hh.v.RH;
+    scaled fsize = (f > 0) ? fontsize[f] : (10 * 65536);
+    uint8_t list_depth = hjfy_docx_read_list_depth();
+
+    uint32_t par_id = hjfy_docx_begin_par(
+        env_name, strlen(env_name),
+        macro_chain, chain_len,
+        fsize,
+        list_depth,
+        0
+    );
+    if (par_id == 0) return;
+
+    int in_inline_math = 0;
+    hjfy_docx_walk_hlist_nodes(
+        par_id,
+        zmem[curlist.headfield].hh.v.RH,
+        nfss_fam, nfss_ser, nfss_shp,
+        &in_inline_math,
+        0, 0,
+        0
+    );
+    hjfy_docx_end_par(par_id);
+
+    /* Prepend zero-width anchor so it rides the first broken line to pdfshipout(). */
+    hjfy_docx_prepend_anchor(curlist.headfield, HJFY_DOCX_ANCHOR_PAR, par_id);
+}
+
+/* Detect alignment (0=Left, 1=Center, 2=Right) from leading/trailing stretchable glue in a table cell. */
+static inline uint8_t hjfy_docx_detect_cell_align(halfword head) {
+    int lead_fil = 0, trail_fil = 0;
+    halfword p = head;
+    /* Check leading glues */
+    while (p != -268435455L && p < himemmin && zmem[p].hh.b0 == 10) {
+        halfword spec = zmem[p + 1].hh.v.LH;
+        if (spec != -268435455L && zmem[spec].hh.b0 >= 1 && zmem[spec + 2].cint > 0) {
+            lead_fil = 1;
+            break;
+        }
+        p = zmem[p].hh.v.RH;
+    }
+    /* Check trailing glue */
+    halfword last_node = -268435455L;
+    p = head;
+    while (p != -268435455L) {
+        last_node = p;
+        p = zmem[p].hh.v.RH;
+    }
+    if (last_node != -268435455L && last_node < himemmin && zmem[last_node].hh.b0 == 10) {
+        halfword spec = zmem[last_node + 1].hh.v.LH;
+        if (spec != -268435455L && zmem[spec].hh.b0 >= 1 && zmem[spec + 2].cint > 0) {
+            trail_fil = 1;
+        }
+    }
+    if (lead_fil && trail_fil) return 1; /* Center */
+    if (lead_fil && !trail_fil) return 2; /* Right */
+    return 0; /* Left */
+}
+
+/* Collect block anchors inside a table cell (for p{} columns or nested tables/math). */
+static inline int hjfy_docx_collect_cell_anchors(uint32_t tbl_id, halfword p, int depth) {
+    if (depth > 16) return 0;
+    int found = 0;
+    while (p != -268435455L) {
+        if (p < himemmin) {
+            if (HJFY_NODE_IS_DOCX_ANCHOR(p)) {
+                uint8_t k = HJFY_DOCX_ANCHOR_KIND(p);
+                uint32_t h = HJFY_DOCX_ANCHOR_HANDLE(p);
+                if (k == HJFY_DOCX_ANCHOR_PAR || k == HJFY_DOCX_ANCHOR_TABLE_START) {
+                    hjfy_docx_table_cell_add_block(tbl_id, k, h);
+                    found++;
+                }
+            } else {
+                quarterword t = zmem[p].hh.b0;
+                if (t == 0 || t == 1) {
+                    found += hjfy_docx_collect_cell_anchors(tbl_id, zmem[p + 5].hh.v.RH, depth + 1);
+                }
+            }
+        }
+        p = zmem[p].hh.v.RH;
+    }
+    return found;
+}
+
+/* Check if a node (rule_node or small vbox wrapping a rule_node, e.g. booktabs) represents a horizontal rule. */
+static inline scaled hjfy_docx_node_rule_height(halfword q) {
+    if (q == -268435455L || q >= himemmin) return 0;
+    quarterword t = zmem[q].hh.b0;
+    if (t == 2) { /* rule_node */
+        scaled h = zmem[q + 3].cint;
+        scaled d = zmem[q + 2].cint;
+        if (h == -1073741824L) h = 26214; /* default_rule 0.4pt */
+        if (d == -1073741824L) d = 0;
+        return (h + d > 0) ? (h + d) : 26214;
+    }
+    if (t == 1) { /* vlist_node e.g. \toprule / \midrule / \bottomrule */
+        halfword inner = zmem[q + 5].hh.v.RH;
+        while (inner != -268435455L) {
+            if (inner < himemmin && zmem[inner].hh.b0 == 2) {
+                return hjfy_docx_node_rule_height(inner);
+            }
+            inner = zmem[inner].hh.v.RH;
+        }
+    }
+    return 0;
+}
+
+/* Capture a complete \halign table right at the top of finalign() before unset_nodes lose span counts. */
+static inline uint32_t hjfy_docx_capture_halign(void) {
+    if (!hjfy_docx_enabled() || outputactive) return 0;
+    if (curlist.modefield != -1) return 0; /* Only capture horizontal alignments (\halign) */
+
+    char env_name[64];
+    hjfy_read_nfss_macro("@currenvir", env_name, sizeof(env_name));
+    uint8_t is_math_align = (nestptr > 0 && nest[nestptr - 1].modefield == 209) ? 1 : 0;
+
+    /* Count rows, max cells per row, and horizontal rules first.
+     * Skip degenerate 0-row alignments and inline \oalign/\ooalign accent stacks
+     * (1-column, 0-rule alignments built inside horizontal paragraph mode, e.g. \c{C}, \c{c}). */
+    int row_count = 0;
+    int max_cells = 0;
+    int has_rules = 0;
+    halfword scan = zmem[curlist.headfield].hh.v.RH;
+    while (scan != -268435455L) {
+        if (scan < himemmin) {
+            if (zmem[scan].hh.b0 == 13) {
+                row_count++;
+                int cols_in_row = 0;
+                halfword lg = zmem[scan + 5].hh.v.RH;
+                halfword cr = (lg != -268435455L) ? zmem[lg].hh.v.RH : -268435455L;
+                while (cr != -268435455L) {
+                    if (cr < himemmin && zmem[cr].hh.b0 == 13) cols_in_row++;
+                    halfword ng = zmem[cr].hh.v.RH;
+                    cr = (ng != -268435455L) ? zmem[ng].hh.v.RH : -268435455L;
+                }
+                if (cols_in_row > max_cells) max_cells = cols_in_row;
+            } else if (hjfy_docx_node_rule_height(scan) > 0) {
+                has_rules = 1;
+            }
+        }
+        scan = zmem[scan].hh.v.RH;
+    }
+    if (row_count == 0) return 0;
+
+    if (!is_math_align && !has_rules && max_cells <= 1 && row_count <= 2) {
+        /* Count total text chars in this tiny 1-col alignment to distinguish inline
+         * \oalign/\ooalign accent stacks (\c{C}, \c{c}, \d{a}: <= 3 chars) from real
+         * 1-col author blocks (\author{Tao Dong, Jia Yu, ...}: dozens of chars). */
+        char probe[32];
+        probe[0] = '\0';
+        size_t probe_len = 0;
+        halfword sp = zmem[curlist.headfield].hh.v.RH;
+        while (sp != -268435455L && probe_len < 16) {
+            if (sp < himemmin && zmem[sp].hh.b0 == 13) {
+                hjfy_docx_extract_box_text_rec(zmem[sp + 5].hh.v.RH, probe, &probe_len, sizeof(probe), 0);
+            }
+            sp = zmem[sp].hh.v.RH;
+        }
+        if (probe_len <= 3) {
+            return 0;
+        }
+    }
+
+    uint32_t tbl_id = hjfy_docx_table_begin(env_name, strlen(env_name), is_math_align);
+    if (tbl_id == 0) return 0;
+
+    char nfss_fam[32], nfss_ser[32], nfss_shp[32];
+    hjfy_read_nfss_macro("f@family", nfss_fam, sizeof(nfss_fam));
+    hjfy_read_nfss_macro("f@series", nfss_ser, sizeof(nfss_ser));
+    hjfy_read_nfss_macro("f@shape", nfss_shp, sizeof(nfss_shp));
+    internalfontnumber curf = zeqtb[27689].hh.v.RH;
+    scaled fsize = (curf > 0) ? fontsize[curf] : (10 * 65536);
+
+    halfword q = zmem[curlist.headfield].hh.v.RH;
+    while (q != -268435455L) {
+        if (q < himemmin) {
+            if (zmem[q].hh.b0 == 13) { /* row unset_node */
+                hjfy_docx_table_row_begin(tbl_id);
+                halfword lead_glue = zmem[q + 5].hh.v.RH;
+                halfword r = (lead_glue != -268435455L) ? zmem[lead_glue].hh.v.RH : -268435455L;
+                while (r != -268435455L) {
+                    if (r < himemmin && zmem[r].hh.b0 == 13) {
+                        uint16_t colspan = (uint16_t)(zmem[r].hh.b1 + 1);
+                        halfword cell_head = zmem[r + 5].hh.v.RH;
+                        uint8_t align = hjfy_docx_detect_cell_align(cell_head);
+                        hjfy_docx_table_cell_begin(tbl_id, colspan, align);
+                        /* First look for nested p{} paragraph / nested table anchors */
+                        int nested = hjfy_docx_collect_cell_anchors(tbl_id, cell_head, 0);
+                        if (nested == 0 && cell_head != -268435455L) {
+                            /* Standard l/c/r restricted horizontal cell */
+                            uint32_t cell_par = hjfy_docx_begin_par(
+                                env_name, strlen(env_name), "", 0, fsize, 0, 1
+                            );
+                            if (cell_par != 0) {
+                                int in_m = 0;
+                                hjfy_docx_walk_hlist_nodes(
+                                    cell_par, cell_head, nfss_fam, nfss_ser, nfss_shp, &in_m, 0, 0, 0
+                                );
+                                hjfy_docx_end_par(cell_par);
+                                hjfy_docx_table_cell_add_block(tbl_id, HJFY_DOCX_ANCHOR_PAR, cell_par);
+                            }
+                        }
+                    }
+                    /* Skip tabskip glue to reach the next cell unset_node */
+                    halfword next_glue = zmem[r].hh.v.RH;
+                    r = (next_glue != -268435455L) ? zmem[next_glue].hh.v.RH : -268435455L;
+                }
+            } else {
+                scaled rule_h = hjfy_docx_node_rule_height(q);
+                if (rule_h > 0) {
+                    hjfy_docx_table_rule(tbl_id, rule_h);
+                }
+            }
+        }
+        q = zmem[q].hh.v.RH;
+    }
+
+    return tbl_id;
+}
+
+/* Check if a box subtree contains any DOCX anchor (or image node). */
+static inline int hjfy_docx_subtree_has_anchor(halfword p, int depth) {
+    if (depth > 16) return 0;
+    while (p != -268435455L) {
+        if (p < himemmin) {
+            if (HJFY_NODE_IS_DOCX_ANCHOR(p)) return 1;
+            quarterword t = zmem[p].hh.b0;
+            if (t == 8 && zmem[p].hh.b1 == 14) return 1;
+            if ((t == 0 || t == 1) && hjfy_docx_subtree_has_anchor(zmem[p + 5].hh.v.RH, depth + 1)) {
+                return 1;
+            }
+        }
+        p = zmem[p].hh.v.RH;
+    }
+    return 0;
+}
+
+/* Check if an anchor-free hbox looks like a single-line caption (e.g. LaTeX \@makecaption
+ * puts single-line captions in `\hbox to \hsize{\hfil #1: #2\hfil}` without calling linebreak).
+ * Reject wrapped body-text lines like "Fig. 3, a future touchdown..." by requiring a genuine
+ * caption delimiter ('.', ':', or end-of-line after the figure/table number). */
+static inline int hjfy_docx_is_caption_hbox(halfword hlist) {
+    char txt[128];
+    txt[0] = '\0';
+    size_t pos = 0;
+    hjfy_docx_extract_box_text_rec(hlist, txt, &pos, sizeof(txt), 0);
+    if (pos < 4) return 0;
+    const char *s = txt;
+    while (*s == ' ') s++;
+    /* CJK captions: 图 / 表 */
+    if (strncmp(s, "\xE5\x9B\xBE", 3) == 0 || strncmp(s, "\xE8\xA1\xA8", 3) == 0) {
+        return 1;
+    }
+    const char *rest = NULL;
+    if (strncmp(s, "Figure", 6) == 0) rest = s + 6;
+    else if (strncmp(s, "Table", 5) == 0) rest = s + 5;
+    else if (strncmp(s, "TABLE", 5) == 0) rest = s + 5;
+    else if (strncmp(s, "Fig.", 4) == 0) rest = s + 4;
+    else if (strncmp(s, "Tab.", 4) == 0) rest = s + 4;
+    else return 0;
+    while (*rest == ' ') rest++;
+    /* Consume figure/table number (digits, dots, Roman numerals) */
+    const char *num_start = rest;
+    while ((*rest >= '0' && *rest <= '9') || *rest == 'I' || *rest == 'V' || *rest == 'X' || *rest == '.') {
+        rest++;
+    }
+    if (rest == num_start) return 0;
+    /* Genuine caption header ends the label with ':', '.', or end-of-line (e.g. "TABLE I"),
+     * never a prose comma ("Fig. 3,") or prose verb ("Fig. 7 compares"). */
+    if (*rest == ':' || *rest == '\0' || *(rest - 1) == '.') {
+        return 1;
+    }
+    return 0;
+}
+
+/* Walk finalized page box at pdfshipout(p, true) to commit surviving semantic anchors. */
+static inline void hjfy_docx_walk_shipout_rec(halfword p, scaled enclosing_w, scaled enclosing_h, int depth) {
+    if (depth > 48) return;
+    while (p != -268435455L) {
+        if (p < himemmin) {
+            if (HJFY_NODE_IS_DOCX_ANCHOR(p)) {
+                hjfy_docx_shipout_commit_anchor(
+                    HJFY_DOCX_ANCHOR_KIND(p),
+                    HJFY_DOCX_ANCHOR_HANDLE(p)
+                );
+            } else {
+                quarterword t = zmem[p].hh.b0;
+                if (t == 0) { /* hlist_node */
+                    halfword inner = zmem[p + 5].hh.v.RH;
+                    if (inner != -268435455L && !hjfy_docx_subtree_has_anchor(inner, 0)
+                        && hjfy_docx_is_caption_hbox(inner)) {
+                        uint32_t cap_id = hjfy_docx_begin_par("figure", 6, "@makecaption", 12, 10 * 65536, 0, 0);
+                        if (cap_id != 0) {
+                            int in_m = 0;
+                            hjfy_docx_walk_hlist_nodes(cap_id, inner, "", "", "", &in_m, 0, 0, 0);
+                            hjfy_docx_end_par(cap_id);
+                            hjfy_docx_shipout_commit_anchor(HJFY_DOCX_ANCHOR_PAR, cap_id);
+                        }
+                    } else {
+                        scaled bw = zmem[p + 1].cint;
+                        scaled bh = zmem[p + 3].cint + zmem[p + 2].cint;
+                        scaled next_w = enclosing_w;
+                        scaled next_h = enclosing_h;
+                        if (bw > 36 * 65536 && (next_w <= 0 || bw < next_w)) {
+                            next_w = bw;
+                            next_h = bh;
+                        }
+                        hjfy_docx_walk_shipout_rec(inner, next_w, next_h, depth + 1);
+                    }
+                } else if (t == 1) { /* vlist_node */
+                    hjfy_docx_walk_shipout_rec(zmem[p + 5].hh.v.RH, enclosing_w, enclosing_h, depth + 1);
+                } else if (t == 8 && zmem[p].hh.b1 == 19) { /* vertical-mode pdf_dest_node (\section, \bibitem, \caption) */
+                    if (zmem[p + 5].hh.b1 > 0) {
+                        char dname[256];
+                        size_t n = hjfy_docx_read_token_list(zmem[p + 5].hh.v.RH, dname, sizeof(dname));
+                        if (n > 0) {
+                            hjfy_docx_shipout_push_dest(dname, n);
+                        }
+                    }
+                } else if (t == 8 && zmem[p].hh.b1 == 14) { /* standalone pdf_refximage_node outside a paragraph */
+                    integer objnum = zmem[p + 4].hh.v.LH;
+                    scaled w = zmem[p + 1].cint;
+                    scaled h = zmem[p + 3].cint + zmem[p + 2].cint;
+                    if (enclosing_w > 0 && enclosing_w < w) {
+                        w = enclosing_w;
+                        if (enclosing_h > 0) h = enclosing_h;
+                    }
+                    uint32_t img_id = hjfy_docx_get_or_register_image(objnum, w, h);
+                    if (img_id != 0) {
+                        hjfy_docx_shipout_commit_anchor(HJFY_DOCX_ANCHOR_IMAGE, img_id);
+                    }
+                }
+            }
+        }
+        p = zmem[p].hh.v.RH;
+    }
+}
+
+/* Check LaTeX2e's `\if@twocolumn` by comparing its eqtb entry directly against `\iftrue`. */
+static inline int hjfy_docx_is_latex_twocolumn(void) {
+    boolean saved_no_new = nonewcontrolsequence;
+    nonewcontrolsequence = true;
+    int is_two = 0;
+    const char *n1 = "if@twocolumn";
+    const char *n2 = "iftrue";
+    integer start = last + 1;
+    if (start + 24 < bufsize) {
+        for (size_t i = 0; i < 12; ++i) buffer[start + (integer)i] = (ASCIIcode)(unsigned char)n1[i];
+        halfword cs_tc = idlookup(start, 12);
+        for (size_t i = 0; i < 6; ++i) buffer[start + (integer)i] = (ASCIIcode)(unsigned char)n2[i];
+        halfword cs_tr = idlookup(start, 6);
+        if (cs_tc != 0 && cs_tc != 15524 && cs_tr != 0 && cs_tr != 15524) {
+            if (zeqtb[cs_tc].hh.b0 == zeqtb[cs_tr].hh.b0
+                && zeqtb[cs_tc].hh.v.RH == zeqtb[cs_tr].hh.v.RH) {
+                is_two = 1;
+            }
+        }
+    }
+    nonewcontrolsequence = saved_no_new;
+    return is_two;
+}
+
+static inline void hjfy_docx_on_shipout(halfword box) {
+    if (!hjfy_docx_enabled() || box == -268435455L || box >= himemmin) return;
+    if (hjfy_docx_is_latex_twocolumn()) {
+        hjfy_docx_set_two_column(1);
+    }
+    hjfy_docx_walk_shipout_rec(zmem[box + 5].hh.v.RH, 0, 0, 0);
+}
+
+static inline void hjfy_docx_notify_pdf_file(strnumber fn) {
+    if (!hjfy_docx_enabled() || fn <= 0 || fn >= strptr) return;
+    poolpointer a = strstart[fn];
+    poolpointer b = strstart[fn + 1];
+    if (b > a) {
+        hjfy_docx_notify_pdf_output((const char *)&strpool[a], (size_t)(b - a));
+    }
 }
 
 #endif /* HJFY_CJK */

@@ -1,0 +1,12 @@
+[package]
+name = "hjfy-docx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Structured DOCX (OOXML + native OMML math + tables + pure-Rust hayro PDF figure rendering) backend for hjfy-pdflatex."
+
+[dependencies]
+hjfy-cjk-core = { path = "../hjfy-cjk-core" }
+thiserror.workspace = true
+zip.workspace = true
+hayro.workspace = true
