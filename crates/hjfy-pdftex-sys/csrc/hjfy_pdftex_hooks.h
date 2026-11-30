@@ -1757,6 +1757,29 @@ static inline int hjfy_docx_try_emit_oalign_accent(uint32_t par_id, halfword vli
     return 0;
 }
 
+/* Check whether a box subtree contains a block-level anchor (PAR or TABLE_START),
+ * used to avoid re-walking \parbox/minipage/nested-tabular inside an inline vlist_node
+ * while still walking \multirow{N}{*}{...} and \shortstack{...}. */
+static inline int hjfy_docx_subtree_has_block_anchor(halfword p, int depth) {
+    if (depth > 16) return 0;
+    while (p != -268435455L) {
+        if (p < himemmin) {
+            if (HJFY_NODE_IS_DOCX_ANCHOR(p)) {
+                uint8_t k = HJFY_DOCX_ANCHOR_KIND(p);
+                if (k == HJFY_DOCX_ANCHOR_PAR || k == HJFY_DOCX_ANCHOR_TABLE_START) {
+                    return 1;
+                }
+            }
+            quarterword t = zmem[p].hh.b0;
+            if ((t == 0 || t == 1) && hjfy_docx_subtree_has_block_anchor(zmem[p + 5].hh.v.RH, depth + 1)) {
+                return 1;
+            }
+        }
+        p = zmem[p].hh.v.RH;
+    }
+    return 0;
+}
+
 /* Walk an unbroken horizontal list and push inline runs/math/images/links/footnotes to `par_id`. */
 static inline void hjfy_docx_walk_hlist_nodes(
     uint32_t par_id,
@@ -1885,10 +1908,29 @@ static inline void hjfy_docx_walk_hlist_nodes(
                     int next_depth = (bw == 0 || depth < 0) ? -(abs_depth + 1) : (abs_depth + 1);
                     hjfy_docx_walk_hlist_nodes(par_id, inner, nfss_fam, nfss_ser, nfss_shp, in_inline_math, next_w, next_h, next_depth);
                 }
-            } else if (t == 1) { /* inline vlist_node (e.g. \oalign for \c{C}/\c{c}) */
+            } else if (t == 1) { /* inline vlist_node (\oalign accents, \multirow{N}{*}{...}, \shortstack) */
                 halfword inner = zmem[p + 5].hh.v.RH;
-                if (inner != -268435455L) {
-                    hjfy_docx_try_emit_oalign_accent(par_id, inner);
+                if (inner != -268435455L && !hjfy_docx_try_emit_oalign_accent(par_id, inner)
+                    && !hjfy_docx_subtree_has_block_anchor(inner, 0)) {
+                    int abs_depth = depth < 0 ? -depth : depth;
+                    int row_idx = 0;
+                    halfword vp = inner;
+                    while (vp != -268435455L) {
+                        if (vp < himemmin) {
+                            quarterword vt = zmem[vp].hh.b0;
+                            if (vt == 0 || vt == 1) {
+                                halfword vinner = zmem[vp + 5].hh.v.RH;
+                                if (vinner != -268435455L) {
+                                    if (row_idx > 0) {
+                                        hjfy_docx_par_push_space(par_id);
+                                    }
+                                    hjfy_docx_walk_hlist_nodes(par_id, vinner, nfss_fam, nfss_ser, nfss_shp, in_inline_math, enclosing_w, enclosing_h, abs_depth + 1);
+                                    row_idx++;
+                                }
+                            }
+                        }
+                        vp = zmem[vp].hh.v.RH;
+                    }
                 }
             } else if (t == 3) { /* insert_node: \footnote{...} */
                 uint32_t fn_pars[32];
