@@ -263,6 +263,7 @@ uint32_t hjfy_docx_register_image(
     int32_t height_sp
 );
 uint32_t hjfy_docx_register_footnote(const uint32_t *par_ids, size_t count);
+uint32_t hjfy_docx_register_vmode_footnote(const uint32_t *par_ids, size_t count);
 
 void     hjfy_docx_shipout_commit_anchor(uint8_t anchor_kind, uint32_t handle_id);
 void     hjfy_docx_shipout_push_dest(const char *name, size_t name_len);

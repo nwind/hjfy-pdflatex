@@ -1177,6 +1177,19 @@ static inline void hjfy_docx_extract_box_text_rec(halfword p, char *buf, size_t 
                 if (sym != 0) {
                     hjfy_docx_append_utf8_buf(sym, buf, pos, cap);
                 }
+            } else if (strstr(tfn, "fontawesometwo") != NULL || strstr(tfn, "fontawesomeone") != NULL
+                || strstr(tfn, "FontAwesome") != NULL || strstr(tfn, "fontawesome") != NULL
+                || strncmp(tfn, "fa5", 3) == 0 || strncmp(tfn, "fa6", 3) == 0
+                || strncmp(tfn, "fa7", 3) == 0 || strncmp(tfn, "academicons", 11) == 0) {
+                uint32_t sym = 0;
+                if (strstr(tfn, "fontawesometwo") != NULL && (ch == 0x51 || ch == 0x52)) {
+                    sym = 0x2709; /* ✉ \faEnvelopeO / \faEnvelope */
+                } else if (strstr(tfn, "fontawesomeone") != NULL && ch == 0x10) {
+                    sym = 0x2709; /* ✉ \faEnvelopeSquare */
+                }
+                if (sym != 0) {
+                    hjfy_docx_append_utf8_buf(sym, buf, pos, cap);
+                }
             } else if (hjfy_docx_is_ts1_font(tfn)) {
                 uint32_t sym = hjfy_docx_decode_ts1_char(ch);
                 if (sym != 0) {
@@ -1780,6 +1793,33 @@ static inline int hjfy_docx_subtree_has_block_anchor(halfword p, int depth) {
     return 0;
 }
 
+/* Check whether an inline vlist_node is LaTeX OT1's `\textunderscore` (`\vbox{\hrule width.3em}`):
+ * a single baseline horizontal rule_node of width ~1pt..12pt and height <= 2pt, with no chars/boxes. */
+static inline int hjfy_docx_is_ot1_underscore_vbox(halfword inner) {
+    int rule_cnt = 0;
+    while (inner != -268435455L) {
+        if (inner >= himemmin) return 0;
+        quarterword t = zmem[inner].hh.b0;
+        if (t == 2) { /* rule_node */
+            scaled w = zmem[inner + 1].cint;
+            scaled h = zmem[inner + 3].cint;
+            scaled d = zmem[inner + 2].cint;
+            if (h == -1073741824L) h = 26214; /* default_rule 0.4pt */
+            if (d == -1073741824L) d = 0;
+            if (w >= 65536 && w <= 12 * 65536 && h >= 0 && h <= 2 * 65536 && d >= 0 && d <= 65536) {
+                rule_cnt++;
+                if (rule_cnt > 1) return 0;
+            } else {
+                return 0;
+            }
+        } else if (t == 0 || t == 1 || t == 6 || t == 8 || t == 3) {
+            return 0;
+        }
+        inner = zmem[inner].hh.v.RH;
+    }
+    return rule_cnt == 1;
+}
+
 /* Walk an unbroken horizontal list and push inline runs/math/images/links/footnotes to `par_id`. */
 static inline void hjfy_docx_walk_hlist_nodes(
     uint32_t par_id,
@@ -1793,10 +1833,12 @@ static inline void hjfy_docx_walk_hlist_nodes(
     int depth
 ) {
     if (depth > 16 || depth < -16) return;
+    internalfontnumber last_font = 0;
     while (p != -268435455L) {
         if (p >= himemmin) {
             if (!*in_inline_math) {
                 internalfontnumber f = (internalfontnumber)zmem[p].hh.b0;
+                if (f > 0) last_font = f;
                 uint32_t ch = (uint32_t)zmem[p].hh.b1;
                 char tfn[68];
                 hjfy_read_tex_font_name(f, tfn, 64);
@@ -1844,6 +1886,7 @@ static inline void hjfy_docx_walk_hlist_nodes(
                 hjfy_docx_par_push_char(par_id, cp, 1, "", cjk_fam, cjk_ser, cjk_shp, fsize);
             } else if (t == 6) { /* ligature_node: decode from original input lig_ptr (immune to autoinst TFM slot permutations) */
                 internalfontnumber f = (internalfontnumber)zmem[p + 1].hh.b0;
+                if (f > 0) last_font = f;
                 char tfn[64];
                 hjfy_read_tex_font_name(f, tfn, sizeof(tfn));
                 scaled fsize = (f > 0) ? fontsize[f] : (10 * 65536);
@@ -1908,9 +1951,18 @@ static inline void hjfy_docx_walk_hlist_nodes(
                     int next_depth = (bw == 0 || depth < 0) ? -(abs_depth + 1) : (abs_depth + 1);
                     hjfy_docx_walk_hlist_nodes(par_id, inner, nfss_fam, nfss_ser, nfss_shp, in_inline_math, next_w, next_h, next_depth);
                 }
-            } else if (t == 1) { /* inline vlist_node (\oalign accents, \multirow{N}{*}{...}, \shortstack) */
+            } else if (t == 1) { /* inline vlist_node (\oalign accents, OT1 \textunderscore, \multirow, \shortstack) */
                 halfword inner = zmem[p + 5].hh.v.RH;
-                if (inner != -268435455L && !hjfy_docx_try_emit_oalign_accent(par_id, inner)
+                if (inner != -268435455L && hjfy_docx_is_ot1_underscore_vbox(inner)) {
+                    char utfn[64];
+                    utfn[0] = '\0';
+                    scaled ufsize = 10 * 65536;
+                    if (last_font > 0) {
+                        hjfy_read_tex_font_name(last_font, utfn, sizeof(utfn));
+                        ufsize = fontsize[last_font];
+                    }
+                    hjfy_docx_par_push_char(par_id, 0x5Fu, 1, utfn, "", "", "", ufsize);
+                } else if (inner != -268435455L && !hjfy_docx_try_emit_oalign_accent(par_id, inner)
                     && !hjfy_docx_subtree_has_block_anchor(inner, 0)) {
                     int abs_depth = depth < 0 ? -depth : depth;
                     int row_idx = 0;
@@ -2111,39 +2163,75 @@ static inline uint8_t hjfy_docx_detect_cell_align(halfword head) {
 }
 
 /* Collect block anchors inside a table cell (for p{} columns or nested tables/math).
- * Never descend into inline math (`math_node` before..after): inner `\substack`/`bmatrix`
- * `\halign` anchors belong to the enclosing `ANCHOR_MATH` AST (`MathNode::TableRef`), not
- * directly to the outer cell, otherwise the surrounding math expression would be skipped. */
-static inline int hjfy_docx_collect_cell_anchors(uint32_t tbl_id, halfword p, int depth) {
+ * Never descend into real inline math (`math_node` before..after that actually holds an
+ * `ANCHOR_MATH`): inner `\substack`/`bmatrix` `\halign` anchors belong to the enclosing
+ * `ANCHOR_MATH` AST (`MathNode::TableRef`), not directly to the outer cell.
+ * HOWEVER, DO descend into LaTeX layout-wrapper `$\vcenter{...}$` math nodes that have
+ * NO `ANCHOR_MATH` (skipped by `hjfy_docx_mlist_is_layout_wrapper`), which wrap `\makecell`,
+ * `\multirowcell`, `\begin{tabular}[c]`, and `\parbox[c]` inside table/author cells! */
+static inline int hjfy_docx_collect_cell_anchors_rec(
+    uint32_t tbl_id,
+    halfword p,
+    int *inner_tbl_depth,
+    int depth
+) {
     if (depth > 16) return 0;
     int found = 0;
-    int in_math = 0;
+    int math_depth = 0;
+    uint8_t math_skip_stack[16];
+    int skip_count = 0;
     while (p != -268435455L) {
         if (p < himemmin) {
             quarterword t = zmem[p].hh.b0;
             if (t == 9) { /* math_node: subtype 0 = before, 1 = after */
                 quarterword sub = zmem[p].hh.b1;
                 if (sub == 0) {
-                    in_math++;
-                } else if (sub == 1 && in_math > 0) {
-                    in_math--;
+                    halfword nxt = zmem[p].hh.v.RH;
+                    uint8_t should_skip = (nxt != -268435455L && nxt < himemmin
+                        && HJFY_NODE_IS_DOCX_ANCHOR(nxt)
+                        && HJFY_DOCX_ANCHOR_KIND(nxt) == HJFY_DOCX_ANCHOR_MATH) ? 1 : 0;
+                    if (math_depth < 16) {
+                        math_skip_stack[math_depth] = should_skip;
+                    }
+                    math_depth++;
+                    if (should_skip) skip_count++;
+                } else if (sub == 1 && math_depth > 0) {
+                    math_depth--;
+                    if (math_depth < 16 && math_skip_stack[math_depth]) {
+                        if (skip_count > 0) skip_count--;
+                    }
                 }
-            } else if (in_math == 0) {
+            } else if (skip_count == 0) {
                 if (HJFY_NODE_IS_DOCX_ANCHOR(p)) {
                     uint8_t k = HJFY_DOCX_ANCHOR_KIND(p);
                     uint32_t h = HJFY_DOCX_ANCHOR_HANDLE(p);
-                    if (k == HJFY_DOCX_ANCHOR_PAR || k == HJFY_DOCX_ANCHOR_TABLE_START) {
+                    if (k == HJFY_DOCX_ANCHOR_TABLE_END) {
+                        if (*inner_tbl_depth > 0) (*inner_tbl_depth)--;
+                    } else if (k == HJFY_DOCX_ANCHOR_TABLE_START) {
+                        if (*inner_tbl_depth == 0) {
+                            hjfy_docx_table_cell_add_block(tbl_id, k, h);
+                            found++;
+                        }
+                        (*inner_tbl_depth)++;
+                    } else if (k == HJFY_DOCX_ANCHOR_PAR && *inner_tbl_depth == 0) {
                         hjfy_docx_table_cell_add_block(tbl_id, k, h);
                         found++;
                     }
                 } else if (t == 0 || t == 1) {
-                    found += hjfy_docx_collect_cell_anchors(tbl_id, zmem[p + 5].hh.v.RH, depth + 1);
+                    found += hjfy_docx_collect_cell_anchors_rec(
+                        tbl_id, zmem[p + 5].hh.v.RH, inner_tbl_depth, depth + 1
+                    );
                 }
             }
         }
         p = zmem[p].hh.v.RH;
     }
     return found;
+}
+
+static inline int hjfy_docx_collect_cell_anchors(uint32_t tbl_id, halfword p, int depth) {
+    int inner_tbl_depth = 0;
+    return hjfy_docx_collect_cell_anchors_rec(tbl_id, p, &inner_tbl_depth, depth);
 }
 
 /* Check if a node (rule_node or small vbox wrapping a rule_node, e.g. booktabs) represents a horizontal rule. */
@@ -2475,6 +2563,49 @@ static inline int hjfy_docx_is_latex_twocolumn(void) {
     }
     nonewcontrolsequence = saved_no_new;
     return is_two;
+}
+
+/* Check whether an insert class number matches LaTeX's `\footins` register. */
+static inline int hjfy_docx_is_footins_class(uint8_t cls) {
+    boolean saved_no_new = nonewcontrolsequence;
+    nonewcontrolsequence = true;
+    integer start = last + 1;
+    int match = 0;
+    if (start + 12 < bufsize) {
+        static const char fname[7] = {'f','o','o','t','i','n','s'};
+        for (int i = 0; i < 7; ++i) buffer[start + i] = (ASCIIcode)(unsigned char)fname[i];
+        halfword cs = idlookup(start, 7);
+        if (cs != 0 && cs != 15524 && zeqtb[cs].hh.b0 == 68) { /* char_given (\chardef) */
+            match = (zeqtb[cs].hh.v.RH == (halfword)cls);
+        }
+    }
+    nonewcontrolsequence = saved_no_new;
+    return match;
+}
+
+/* Capture vertical-mode `\insert\footins{...}` (`\thanks`, `\footnotetext`, `\blfootnote`,
+ * AAAI copyright notices) as custom-mark Word footnotes so they never leak inline into
+ * Section 1 Introduction when TeX ships `\box\footins` between columns. */
+static inline void hjfy_docx_on_insert_node(halfword ins, integer mode) {
+    if (!hjfy_docx_enabled() || outputactive) return;
+    if (mode != 1 && mode != -1) return; /* Horizontal-mode \footnote is handled in walk_hlist_nodes */
+    if (ins == -268435455L || ins >= himemmin || zmem[ins].hh.b0 != 3) return;
+    if (!hjfy_docx_is_footins_class(zmem[ins].hh.b1)) return;
+    uint32_t fn_pars[32];
+    size_t fn_cnt = 0;
+    int has_non_par = 0;
+    hjfy_docx_collect_anchors_in_list(zmem[ins + 4].hh.v.LH, fn_pars, &fn_cnt, 32, &has_non_par, 0);
+    if (fn_cnt > 0 && !has_non_par) {
+        uint32_t fn_id = hjfy_docx_register_vmode_footnote(fn_pars, fn_cnt);
+        if (fn_id != 0) {
+            halfword anchor = hjfy_docx_make_anchor_node(HJFY_DOCX_ANCHOR_FOOTNOTE, fn_id);
+            zmem[anchor].hh.v.RH = zmem[ins].hh.v.RH;
+            zmem[ins].hh.v.RH = anchor;
+            if (curlist.tailfield == ins) {
+                curlist.tailfield = anchor;
+            }
+        }
+    }
 }
 
 static inline void hjfy_docx_on_shipout(halfword box) {

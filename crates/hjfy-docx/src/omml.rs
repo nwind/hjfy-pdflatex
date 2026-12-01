@@ -7,11 +7,15 @@ use crate::math_font_map::MathVariant;
 use crate::math_noad::{CapturedMath, MathNode};
 use crate::ooxml::DocumentArena;
 
-/// Appends an inline `<m:oMath>...</m:oMath>` element to `out`.
+/// Appends an inline `<m:oMath>...</m:oMath>` element to `out` (omitted if empty).
 pub fn emit_inline_omml(out: &mut String, math: &CapturedMath, arena: Option<&DocumentArena>) {
-    out.push_str("<m:oMath>");
-    emit_nodes(out, &math.nodes, false, arena);
-    out.push_str("</m:oMath>");
+    let mut inner = String::new();
+    emit_nodes(&mut inner, &math.nodes, false, arena);
+    if !inner.is_empty() {
+        out.push_str("<m:oMath>");
+        out.push_str(&inner);
+        out.push_str("</m:oMath>");
+    }
 }
 
 /// Appends a display `<w:p>` containing `<m:oMathPara>` (and optional right-aligned
@@ -390,6 +394,63 @@ fn emit_nodes_rec(
                 }
             }
         }
+        // Pair TeX `\big`/`\Big`/`\bigg`/`\Bigg` empty `\left<d>\vbox{}\right.` delimiters
+        // (including closing delimiters carrying sub/superscripts like `\Big|^\beta` or
+        // `\Big)^{1/\beta}`) into native stretching OMML `<m:d>` groups.
+        if let Some(open_ch) = empty_single_delim_char(&nodes[i], arena, 0)
+            && let Some(expected_close) = matching_big_close_delim(open_ch)
+            && let Some(close_idx) =
+                find_matching_big_close(&nodes[i + 1..], open_ch, expected_close, arena)
+        {
+            let j = i + 1 + close_idx;
+            let inner_slice = &nodes[i + 1..j];
+            if let MathNode::Scripts {
+                sub,
+                sup,
+                ..
+            } = &nodes[j]
+            {
+                match (sub.as_deref(), sup.as_deref()) {
+                    (Some(sb), Some(sp)) => {
+                        out.push_str("<m:sSubSup><m:e>");
+                        emit_delim_open(out, Some(open_ch), Some(expected_close));
+                        emit_nodes_rec(out, inner_slice, is_display, arena, ref_depth);
+                        out.push_str("</m:e></m:d></m:e><m:sub>");
+                        emit_nodes(out, sb, false, arena);
+                        out.push_str("</m:sub><m:sup>");
+                        emit_nodes(out, sp, false, arena);
+                        out.push_str("</m:sup></m:sSubSup>");
+                    }
+                    (Some(sb), None) => {
+                        out.push_str("<m:sSub><m:e>");
+                        emit_delim_open(out, Some(open_ch), Some(expected_close));
+                        emit_nodes_rec(out, inner_slice, is_display, arena, ref_depth);
+                        out.push_str("</m:e></m:d></m:e><m:sub>");
+                        emit_nodes(out, sb, false, arena);
+                        out.push_str("</m:sub></m:sSub>");
+                    }
+                    (None, Some(sp)) => {
+                        out.push_str("<m:sSup><m:e>");
+                        emit_delim_open(out, Some(open_ch), Some(expected_close));
+                        emit_nodes_rec(out, inner_slice, is_display, arena, ref_depth);
+                        out.push_str("</m:e></m:d></m:e><m:sup>");
+                        emit_nodes(out, sp, false, arena);
+                        out.push_str("</m:sup></m:sSup>");
+                    }
+                    (None, None) => {
+                        emit_delim_open(out, Some(open_ch), Some(expected_close));
+                        emit_nodes_rec(out, inner_slice, is_display, arena, ref_depth);
+                        out.push_str("</m:e></m:d>");
+                    }
+                }
+            } else {
+                emit_delim_open(out, Some(open_ch), Some(expected_close));
+                emit_nodes_rec(out, inner_slice, is_display, arena, ref_depth);
+                out.push_str("</m:e></m:d>");
+            }
+            i = j + 1;
+            continue;
+        }
         // Check for n-ary operator with optional scripts followed by integrand/summand
         if let Some(consumed) = try_emit_nary(out, &nodes[i..], is_display, arena) {
             i += consumed;
@@ -470,6 +531,89 @@ fn fuse_not_relation(rel: &str, allow_pipe: bool) -> Option<&'static str> {
         "⇔" => Some("⇎"),
         _ => None,
     }
+}
+
+fn empty_single_delim_char<'a>(
+    node: &'a MathNode,
+    arena: Option<&'a DocumentArena>,
+    depth: u8,
+) -> Option<&'a str> {
+    if depth > 4 {
+        return None;
+    }
+    match node {
+        MathNode::Delimiter { left, right, body } if body.is_empty() => match (left, right) {
+            (Some(l), None) if !l.is_empty() => Some(l.as_str()),
+            (None, Some(r)) if !r.is_empty() => Some(r.as_str()),
+            _ => None,
+        },
+        MathNode::Group(children) if children.len() == 1 => {
+            empty_single_delim_char(&children[0], arena, depth + 1)
+        }
+        MathNode::MathRef(mid) => {
+            let m = arena?.maths.get(mid)?;
+            if m.nodes.len() == 1 {
+                empty_single_delim_char(&m.nodes[0], arena, depth + 1)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn empty_single_delim_or_script_char<'a>(
+    node: &'a MathNode,
+    arena: Option<&'a DocumentArena>,
+) -> Option<&'a str> {
+    if let Some(ch) = empty_single_delim_char(node, arena, 0) {
+        return Some(ch);
+    }
+    if let MathNode::Scripts { base, .. } = node {
+        return empty_single_delim_char(base, arena, 0);
+    }
+    None
+}
+
+fn matching_big_close_delim(open: &str) -> Option<&'static str> {
+    match open {
+        "(" => Some(")"),
+        "[" => Some("]"),
+        "{" => Some("}"),
+        "⟨" => Some("⟩"),
+        "⌊" => Some("⌋"),
+        "⌈" => Some("⌉"),
+        "|" => Some("|"),
+        "‖" => Some("‖"),
+        _ => None,
+    }
+}
+
+fn find_matching_big_close(
+    rest: &[MathNode],
+    open_ch: &str,
+    close_ch: &str,
+    arena: Option<&DocumentArena>,
+) -> Option<usize> {
+    let symmetric = open_ch == close_ch;
+    let mut depth = 0usize;
+    for (idx, n) in rest.iter().enumerate() {
+        if let Some(ch) = empty_single_delim_or_script_char(n, arena) {
+            if symmetric {
+                if ch == close_ch && idx > 0 {
+                    return Some(idx);
+                }
+            } else if ch == open_ch {
+                depth += 1;
+            } else if ch == close_ch {
+                if depth == 0 {
+                    return Some(idx);
+                }
+                depth -= 1;
+            }
+        }
+    }
+    None
 }
 
 fn is_nary_node(node: &MathNode) -> bool {
@@ -561,8 +705,12 @@ fn try_emit_nary(
     }
     out.push_str("</m:sup><m:e>");
     // Attach immediate single non-nary operand if available; keep empty body before
-    // another n-ary operator (e.g. `\sum_i \sum_j`) so both render as full `<m:nary>`.
-    if slice.len() > 1 && !is_nary_node(&slice[1]) {
+    // another n-ary operator (e.g. `\sum_i \sum_j`) or an opening `\Big`-style empty
+    // delimiter so it can pair with its closing delimiter in the outer loop.
+    if slice.len() > 1
+        && !is_nary_node(&slice[1])
+        && empty_single_delim_char(&slice[1], arena, 0).is_none()
+    {
         emit_node(out, &slice[1], is_display, arena);
         out.push_str("</m:e></m:nary>");
         return Some(2);
@@ -715,9 +863,24 @@ fn emit_node(
             out.push_str("</m:e></m:groupChr>");
         }
         MathNode::Delimiter { left, right, body } => {
-            emit_delim_open(out, left.as_deref(), right.as_deref());
-            emit_nodes(out, body, is_display, arena);
-            out.push_str("</m:e></m:d>");
+            if body.is_empty() {
+                // Unpaired TeX `\big`/`\Big` standalone sizing delimiter: emit plain symbol
+                // instead of an empty `<m:d><m:e/></m:d>` box which renders an ugly gap in Word.
+                if let Some(l) = left.as_deref()
+                    && !l.is_empty()
+                {
+                    emit_math_run(out, l, MathVariant::Plain);
+                }
+                if let Some(r) = right.as_deref()
+                    && !r.is_empty()
+                {
+                    emit_math_run(out, r, MathVariant::Plain);
+                }
+            } else {
+                emit_delim_open(out, left.as_deref(), right.as_deref());
+                emit_nodes(out, body, is_display, arena);
+                out.push_str("</m:e></m:d>");
+            }
         }
         MathNode::Matrix { rows } => {
             out.push_str("<m:m>");

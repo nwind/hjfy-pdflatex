@@ -377,6 +377,10 @@ pub struct CapturedImage {
 pub struct CapturedFootnote {
     pub id: HandleId,
     pub par_ids: Vec<HandleId>,
+    /// True for vertical-mode unnumbered/symbolic footnotes (`\thanks`, `\footnotetext`,
+    /// `\blfootnote`, AAAI copyright notices) that carry their own marker (`*`, `†`, `‡`, or none)
+    /// and should use `<w:footnoteReference w:customMarkFollows="1"/>` in OOXML.
+    pub custom_mark: bool,
 }
 
 /// Final committed top-level document block after `pdfshipout()` filtering.
@@ -389,4 +393,5 @@ pub enum CommittedBlock {
     },
     Table(HandleId),
     Image(HandleId),
+    VmodeFootnote(HandleId),
 }

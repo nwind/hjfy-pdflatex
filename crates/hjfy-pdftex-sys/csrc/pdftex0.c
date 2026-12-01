@@ -39223,6 +39223,9 @@ handlerightbrace ( void )
 	mem [curlist .tailfield + 4 ].hh .v.RH = q ;
 	mem [curlist .tailfield + 2 ].cint = d ;
 	mem [curlist .tailfield + 1 ].cint = f ;
+#ifdef HJFY_CJK
+	hjfy_docx_on_insert_node ( curlist .tailfield , curlist .modefield ) ;
+#endif
       } 
       else {
 	  

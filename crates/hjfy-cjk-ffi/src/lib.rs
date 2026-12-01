@@ -719,6 +719,20 @@ pub unsafe extern "C" fn hjfy_docx_register_footnote(par_ids: *const u32, count:
     hjfy_docx::collector::register_footnote(slice.to_vec())
 }
 
+/// # Safety
+/// `par_ids` must be valid for `count` `u32` elements when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hjfy_docx_register_vmode_footnote(
+    par_ids: *const u32,
+    count: usize,
+) -> u32 {
+    if par_ids.is_null() || count == 0 {
+        return 0;
+    }
+    let slice = unsafe { slice::from_raw_parts(par_ids, count) };
+    hjfy_docx::collector::register_vmode_footnote(slice.to_vec())
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn hjfy_docx_shipout_commit_anchor(anchor_kind: u8, handle_id: u32) {
     hjfy_docx::collector::shipout_commit_anchor(anchor_kind, handle_id);

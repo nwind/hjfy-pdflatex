@@ -130,6 +130,14 @@ pub fn decode_text_char(cp: u32, is_cjk: bool, tex_font_name: &str) -> Option<St
         return Some(s.to_owned());
     }
 
+    // Text-mode FontAwesome envelope icons (`FontAwesome--fontawesometwo` 0x51/0x52, `fontawesomeone` 0x10)
+    if base.contains("fontawesometwo") && matches!(b, 0x51 | 0x52) {
+        return Some("✉".to_owned());
+    }
+    if base.contains("fontawesomeone") && b == 0x10 {
+        return Some("✉".to_owned());
+    }
+
     // Skip proprietary icon fonts (FontAwesome5, Academicons, bbding) so PUA
     // icon slots don't turn into garbled T1 accented letters (`ĂWebsite ğGitHub`).
     if is_icon_font(&lower) {

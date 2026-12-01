@@ -240,11 +240,34 @@ fn build_document_xml(arena: &DocumentArena, rels: &mut RelRegistry) -> String {
 
     // Filter out effectively-empty blocks before layout-section planning so skipped
     // empty paragraphs never break Title/Author/Figure+Caption adjacency or emit empty sections.
-    let visible_blocks: Vec<&CommittedBlock> = arena
-        .committed
-        .iter()
-        .filter(|b| is_visible_block(b, arena))
-        .collect();
+    // Attach vertical-mode footnotes (`\thanks`, `\footnotetext`, `\blfootnote`, AAAI copyright)
+    // to the immediately preceding (or first leading) visible paragraph so they render cleanly
+    // in the real Word page footer without interrupting Section 1 Introduction mid-column.
+    let mut visible_blocks: Vec<&CommittedBlock> = Vec::with_capacity(arena.committed.len());
+    let mut attached_vmode_fns: Vec<Vec<HandleId>> = Vec::with_capacity(arena.committed.len());
+    let mut last_par_vis_idx: Option<usize> = None;
+    let mut pending_leading_vmode_fns: Vec<HandleId> = Vec::new();
+    for block in &arena.committed {
+        if let CommittedBlock::VmodeFootnote(fn_id) = block {
+            if let Some(pi) = last_par_vis_idx {
+                attached_vmode_fns[pi].push(*fn_id);
+            } else {
+                pending_leading_vmode_fns.push(*fn_id);
+            }
+            continue;
+        }
+        if is_visible_block(block, arena) {
+            let vis_idx = visible_blocks.len();
+            visible_blocks.push(block);
+            attached_vmode_fns.push(Vec::new());
+            if matches!(block, CommittedBlock::Paragraph(_)) {
+                last_par_vis_idx = Some(vis_idx);
+                if !pending_leading_vmode_fns.is_empty() {
+                    attached_vmode_fns[vis_idx].append(&mut pending_leading_vmode_fns);
+                }
+            }
+        }
+    }
 
     // Track whether the current continuous section is 1-col (false) or 2-col (true).
     let mut currently_two_col = !arena.two_column;
@@ -255,7 +278,8 @@ fn build_document_xml(arena: &DocumentArena, rels: &mut RelRegistry) -> String {
         // - Leading Title / Author / Date + any leading full-width teaser figure & caption -> 1-col
         // - Later full-width figure* (`width > 280pt`) + its immediately following caption -> 1-col
         // - Everything else -> 2-col
-        let block_is_full_width = compute_full_width_flags(&visible_blocks, arena);
+        let (block_is_full_width, front_matter_end) =
+            compute_full_width_flags(&visible_blocks, arena);
         currently_two_col =
             arena.two_column && !block_is_full_width.first().copied().unwrap_or(false);
 
@@ -268,9 +292,15 @@ fn build_document_xml(arena: &DocumentArena, rels: &mut RelRegistry) -> String {
                 currently_two_col = want_two_col;
             }
             let in_narrow_col = currently_two_col;
+            let in_front_matter = idx < front_matter_end;
             match block {
                 CommittedBlock::Paragraph(par_id) => {
                     if let Some(par) = arena.paragraphs.get(par_id) {
+                        let is_img_only = !par.inlines.is_empty()
+                            && par
+                                .inlines
+                                .iter()
+                                .all(|n| matches!(n, InlineNode::Image { .. }));
                         let (ordered_num_id, in_active_list) = match par.role {
                             BlockRole::ListItem {
                                 ordered: true,
@@ -303,6 +333,8 @@ fn build_document_xml(arena: &DocumentArena, rels: &mut RelRegistry) -> String {
                                 None,
                                 active_ordered_num_ids.iter().any(Option::is_some),
                             ),
+                            BlockRole::Caption => (None, false),
+                            _ if is_img_only => (None, false),
                             _ => {
                                 active_ordered_num_ids = [None; 4];
                                 (None, false)
@@ -318,6 +350,7 @@ fn build_document_xml(arena: &DocumentArena, rels: &mut RelRegistry) -> String {
                             None,
                             ordered_num_id,
                             in_active_list,
+                            &attached_vmode_fns[idx],
                         );
                     }
                 }
@@ -335,11 +368,17 @@ fn build_document_xml(arena: &DocumentArena, rels: &mut RelRegistry) -> String {
                         if !tbl.is_math_align {
                             active_ordered_num_ids = [None; 4];
                         }
-                        emit_table_or_math_align(&mut out, tbl, arena, rels, in_narrow_col);
+                        emit_table_or_math_align(
+                            &mut out,
+                            tbl,
+                            arena,
+                            rels,
+                            in_narrow_col,
+                            in_front_matter,
+                        );
                     }
                 }
                 CommittedBlock::Image(img_id) => {
-                    active_ordered_num_ids = [None; 4];
                     if let Some(img) = arena.images.get(img_id) {
                         emit_standalone_image_paragraph(
                             &mut out,
@@ -350,6 +389,7 @@ fn build_document_xml(arena: &DocumentArena, rels: &mut RelRegistry) -> String {
                         );
                     }
                 }
+                CommittedBlock::VmodeFootnote(_) => {}
             }
         }
     }
@@ -436,37 +476,94 @@ fn is_visible_block(block: &CommittedBlock, arena: &DocumentArena) -> bool {
             })
         }),
         CommittedBlock::Image(iid) => arena.images.contains_key(iid),
+        CommittedBlock::VmodeFootnote(_) => false,
     }
 }
 
-fn compute_full_width_flags(blocks: &[&CommittedBlock], arena: &DocumentArena) -> Vec<bool> {
+fn is_leading_front_matter_par(par: &CapturedParagraph, saw_title: bool) -> bool {
+    if matches!(par.role, BlockRole::Title | BlockRole::Author | BlockRole::Date) {
+        return true;
+    }
+    if !saw_title {
+        return false;
+    }
+    if par.role != BlockRole::Paragraph {
+        return false;
+    }
+    if par.bookmarks.iter().any(|b| {
+        b.starts_with("section.")
+            || b.starts_with("chapter.")
+            || b.starts_with("subsection.")
+    }) {
+        return false;
+    }
+    let plain = par.plain_text();
+    let t = plain.trim();
+    if t.is_empty() || t.chars().count() > 260 {
+        return false;
+    }
+    let low = t.to_ascii_lowercase();
+    if low.starts_with("abstract")
+        || low.starts_with("ccs concepts")
+        || low.starts_with("keywords")
+        || low.starts_with("acm reference format")
+        || low.starts_with("index terms")
+        || low.starts_with("proceedings of ")
+        || low.starts_with("1 ")
+        || low.starts_with("1.")
+        || low.starts_with("i.")
+    {
+        return false;
+    }
+    // Author/affiliation/email lines after Title in ICML / ACMart / CVPR front-matter
+    true
+}
+
+fn compute_full_width_flags(
+    blocks: &[&CommittedBlock],
+    arena: &DocumentArena,
+) -> (Vec<bool>, usize) {
     let n = blocks.len();
     let mut full = vec![false; n];
-    if !arena.two_column {
-        return full;
-    }
 
-    // 1. Leading Title / Author / Date + optional teaser figure & caption
+    // 1. Leading Title / Author / Date / front-matter author tables + optional teaser figure & caption
     let mut i = 0;
-    while i < n && i < 12 {
+    let mut saw_title = false;
+    while i < n && i < 24 {
         let is_hdr = match blocks[i] {
             CommittedBlock::Paragraph(pid) => arena.paragraphs.get(pid).is_some_and(|p| {
-                matches!(p.role, BlockRole::Title | BlockRole::Author | BlockRole::Date)
+                if p.is_effectively_empty() {
+                    true
+                } else if p.role == BlockRole::Title {
+                    saw_title = true;
+                    true
+                } else {
+                    is_leading_front_matter_par(p, saw_title)
+                }
             }),
-            CommittedBlock::Table(tid) => arena.tables.get(tid).is_some_and(is_author_layout_table),
+            CommittedBlock::Table(tid) => arena
+                .tables
+                .get(tid)
+                .is_some_and(|t| is_author_layout_table(t, saw_title)),
             _ => false,
         };
         if is_hdr {
-            full[i] = true;
+            if arena.two_column {
+                full[i] = true;
+            }
             i += 1;
         } else if i > 0 && block_has_full_width_image(blocks[i], arena) {
-            full[i] = true;
+            if arena.two_column {
+                full[i] = true;
+            }
             i += 1;
             if i < n
                 && let CommittedBlock::Paragraph(cpid) = blocks[i]
                 && arena.paragraphs.get(cpid).is_some_and(|p| p.role == BlockRole::Caption)
             {
-                full[i] = true;
+                if arena.two_column {
+                    full[i] = true;
+                }
                 i += 1;
             }
             break;
@@ -474,8 +571,12 @@ fn compute_full_width_flags(blocks: &[&CommittedBlock], arena: &DocumentArena) -
             break;
         }
     }
+    let front_matter_end = i;
+    if !arena.two_column {
+        return (full, front_matter_end);
+    }
 
-    // 2. Any later full-width figure* (`width > 280pt`) or wide table* (`>= 9` cols) + its Caption
+    // 2. Any later full-width figure* (`width > 280pt`) or wide table* (`>= 8` cols) + its Caption
     let mut k = i;
     while k < n {
         if block_has_full_width_image(blocks[k], arena) {
@@ -511,7 +612,7 @@ fn compute_full_width_flags(blocks: &[&CommittedBlock], arena: &DocumentArena) -
         k += 1;
     }
 
-    full
+    (full, front_matter_end)
 }
 
 fn estimate_math_nodes_width(nodes: &[crate::math_noad::MathNode], arena: &DocumentArena, depth: u8) -> usize {
@@ -649,7 +750,7 @@ fn block_is_wide_table(block: &CommittedBlock, arena: &DocumentArena) -> bool {
     let Some(tbl) = arena.tables.get(tid) else {
         return false;
     };
-    if tbl.is_math_align || is_author_layout_table(tbl) {
+    if tbl.is_math_align || is_author_layout_table(tbl, false) {
         return false;
     }
     let max_cols = tbl
@@ -702,7 +803,7 @@ fn block_is_wide_table(block: &CommittedBlock, arena: &DocumentArena) -> bool {
     false
 }
 
-fn is_author_layout_table(tbl: &CapturedTable) -> bool {
+fn is_author_layout_table(tbl: &CapturedTable, in_front_matter: bool) -> bool {
     let has_any_rule = tbl
         .rows
         .iter()
@@ -717,12 +818,37 @@ fn is_author_layout_table(tbl: &CapturedTable) -> bool {
         .max()
         .unwrap_or(0);
     let env_low = tbl.env_name.to_ascii_lowercase();
+    if in_front_matter && max_cols <= 1 && tbl.rows.len() <= 14 {
+        return env_low.is_empty()
+            || env_low == "document"
+            || env_low == "center"
+            || env_low == "tabular"
+            || env_low.contains("author")
+            || env_low.contains("title");
+    }
     max_cols <= 1
-        && tbl.rows.len() <= 4
+        && tbl.rows.len() <= 8
         && (env_low.is_empty()
             || env_low == "document"
             || env_low == "center"
             || env_low.contains("author"))
+}
+
+fn is_inline_cell_stack_table(tbl: &CapturedTable) -> bool {
+    let has_any_rule = tbl
+        .rows
+        .iter()
+        .any(|r| r.top_rule_sp > 0 || r.bottom_rule_sp > 0);
+    if has_any_rule || tbl.is_math_align {
+        return false;
+    }
+    let max_cols = tbl
+        .rows
+        .iter()
+        .map(|r| r.cells.iter().map(|c| c.colspan.max(1) as usize).sum::<usize>())
+        .max()
+        .unwrap_or(0);
+    max_cols <= 1
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -736,6 +862,7 @@ fn emit_paragraph(
     cell_font_half_pt: Option<u32>,
     ordered_num_id: Option<u32>,
     in_active_list: bool,
+    extra_vmode_footnotes: &[HandleId],
 ) {
     if par.is_effectively_empty() && par.bookmarks.is_empty() {
         return;
@@ -893,6 +1020,16 @@ fn emit_paragraph(
             in_narrow_col,
             cell_font_half_pt,
         );
+    }
+
+    for &fn_handle in extra_vmode_footnotes {
+        let docx_fn_id = rels.register_footnote(fn_handle);
+        // ECMA-376 §17.11.14: `w:customMarkFollows="1"` MUST be followed by a `<w:t>`
+        // inside the same run; a zero-width space satisfies Word's parser for back-to-back
+        // custom footnotes (`\thanks`, `\footnotetext`) without drawing a visible marker.
+        out.push_str("<w:r><w:footnoteReference w:customMarkFollows=\"1\" w:id=\"");
+        out.push_str(&docx_fn_id.to_string());
+        out.push_str("\"/><w:t>&#x200B;</w:t></w:r>");
     }
 
     for bm_id in open_bookmarks {
@@ -1123,12 +1260,197 @@ fn try_extract_plain_underline_text(math: &crate::math_noad::CapturedMath) -> Op
     if buf.is_empty() { None } else { Some(buf) }
 }
 
+fn emit_author_layout_table_contents(
+    out: &mut String,
+    tbl: &CapturedTable,
+    arena: &DocumentArena,
+    rels: &mut RelRegistry,
+    in_narrow_col: bool,
+    depth: u8,
+) {
+    if depth > 6 {
+        return;
+    }
+    for row in &tbl.rows {
+        for cell in &row.cells {
+            for &(kind, hid) in &cell.block_handles {
+                match kind {
+                    ANCHOR_PAR => {
+                        if let Some(par) = arena.paragraphs.get(&hid)
+                            && !par.is_effectively_empty()
+                        {
+                            let mut author_par = par.clone();
+                            author_par.role = BlockRole::Author;
+                            emit_paragraph(
+                                out,
+                                &author_par,
+                                arena,
+                                rels,
+                                None,
+                                in_narrow_col,
+                                None,
+                                None,
+                                false,
+                                &[],
+                            );
+                        }
+                    }
+                    ANCHOR_TABLE_START => {
+                        if let Some(nested) = arena.tables.get(&hid) {
+                            let nested_has_rule = nested
+                                .rows
+                                .iter()
+                                .any(|r| r.top_rule_sp > 0 || r.bottom_rule_sp > 0);
+                            let nested_max_cols = nested
+                                .rows
+                                .iter()
+                                .map(|r| {
+                                    r.cells
+                                        .iter()
+                                        .map(|c| c.colspan.max(1) as usize)
+                                        .sum::<usize>()
+                                })
+                                .max()
+                                .unwrap_or(0);
+                            if !nested_has_rule && nested_max_cols <= 1 {
+                                emit_author_layout_table_contents(
+                                    out,
+                                    nested,
+                                    arena,
+                                    rels,
+                                    in_narrow_col,
+                                    depth + 1,
+                                );
+                            } else {
+                                // Multi-column author grid (e.g. 2-col author tabular inside \author)
+                                emit_table_or_math_align(
+                                    out,
+                                    nested,
+                                    arena,
+                                    rels,
+                                    in_narrow_col,
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_flattened_cell_stack(
+    out: &mut String,
+    tbl: &CapturedTable,
+    arena: &DocumentArena,
+    rels: &mut RelRegistry,
+    align: CellAlign,
+    in_narrow_col: bool,
+    cell_font_half_pt: Option<u32>,
+    depth: u8,
+) -> bool {
+    if depth > 6 {
+        return false;
+    }
+    let mut emitted_any = false;
+    for row in &tbl.rows {
+        for cell in &row.cells {
+            for &(kind, hid) in &cell.block_handles {
+                match kind {
+                    ANCHOR_PAR => {
+                        if let Some(par) = arena.paragraphs.get(&hid)
+                            && !par.is_effectively_empty()
+                        {
+                            emit_paragraph(
+                                out,
+                                par,
+                                arena,
+                                rels,
+                                Some(align),
+                                in_narrow_col,
+                                cell_font_half_pt,
+                                None,
+                                false,
+                                &[],
+                            );
+                            emitted_any = true;
+                        }
+                    }
+                    ANCHOR_MATH => {
+                        if let Some(math) = arena.maths.get(&hid) {
+                            out.push_str("<w:p><w:pPr><w:jc w:val=\"center\"/></w:pPr>");
+                            emit_inline_omml(out, math, Some(arena));
+                            out.push_str("</w:p>");
+                            emitted_any = true;
+                        }
+                    }
+                    ANCHOR_TABLE_START => {
+                        if let Some(nested) = arena.tables.get(&hid) {
+                            if is_inline_cell_stack_table(nested) {
+                                emitted_any |= emit_flattened_cell_stack(
+                                    out,
+                                    nested,
+                                    arena,
+                                    rels,
+                                    align,
+                                    in_narrow_col,
+                                    cell_font_half_pt,
+                                    depth + 1,
+                                );
+                            } else {
+                                emit_table_or_math_align(
+                                    out,
+                                    nested,
+                                    arena,
+                                    rels,
+                                    in_narrow_col,
+                                    false,
+                                );
+                                emitted_any = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    emitted_any
+}
+
+fn nested_table_max_line_chars(tbl: &CapturedTable, arena: &DocumentArena, depth: u8) -> usize {
+    if depth > 4 {
+        return 0;
+    }
+    let mut max_len = 0usize;
+    for row in &tbl.rows {
+        for cell in &row.cells {
+            for &(kind, hid) in &cell.block_handles {
+                if kind == ANCHOR_PAR
+                    && let Some(p) = arena.paragraphs.get(&hid)
+                {
+                    max_len = max_len.max(p.plain_text().trim().chars().count());
+                } else if kind == ANCHOR_TABLE_START
+                    && let Some(nested) = arena.tables.get(&hid)
+                {
+                    max_len = max_len.max(nested_table_max_line_chars(nested, arena, depth + 1));
+                }
+            }
+        }
+    }
+    max_len
+}
+
 fn emit_table_or_math_align(
     out: &mut String,
     tbl: &CapturedTable,
     arena: &DocumentArena,
     rels: &mut RelRegistry,
     in_narrow_col: bool,
+    in_front_matter: bool,
 ) {
     if tbl.rows.is_empty() {
         return;
@@ -1171,23 +1493,10 @@ fn emit_table_or_math_align(
         }
     }
 
-    // Unwrap borderless 1-column author/layout tabular blocks (e.g. ieeeconf `\author`)
-    // directly into centered Author paragraphs instead of drawing a boxed table.
-    if is_author_layout_table(tbl) {
-        for row in &tbl.rows {
-            for cell in &row.cells {
-                for &(kind, hid) in &cell.block_handles {
-                    if kind == ANCHOR_PAR
-                        && let Some(par) = arena.paragraphs.get(&hid)
-                        && !par.is_effectively_empty()
-                    {
-                        let mut author_par = par.clone();
-                        author_par.role = BlockRole::Author;
-                        emit_paragraph(out, &author_par, arena, rels, None, in_narrow_col, None, None, false);
-                    }
-                }
-            }
-        }
+    // Unwrap borderless 1-column author/layout tabular blocks (e.g. ieeeconf/iccv/neurips `\author`)
+    // directly into centered Author paragraphs (or nested multi-col author grids) instead of a boxed table.
+    if is_author_layout_table(tbl, in_front_matter) {
+        emit_author_layout_table_contents(out, tbl, arena, rels, in_narrow_col, 0);
         return;
     }
 
@@ -1235,6 +1544,10 @@ fn emit_table_or_math_align(
                         && let Some(p) = arena.paragraphs.get(&hid)
                     {
                         len = len.max(p.plain_text().trim().chars().count());
+                    } else if kind == ANCHOR_TABLE_START
+                        && let Some(nested) = arena.tables.get(&hid)
+                    {
+                        len = len.max(nested_table_max_line_chars(nested, arena, 0));
                     }
                 }
                 col_weights[c_idx] = col_weights[c_idx].max(len.clamp(3, 28));
@@ -1320,6 +1633,7 @@ fn emit_table_or_math_align(
 
     // Filter out empty dummy alignment rows produced by `\cmidrule` / `\cline` while
     // promoting their horizontal rule divider onto the adjacent visible row's border.
+    // Never fabricate a fake rule for empty spacing rows inside borderless layout tables.
     let mut visible_rows: Vec<(&crate::ir::CapturedTableRow, i32, i32)> =
         Vec::with_capacity(tbl.rows.len());
     let mut pending_top_rule: i32 = 0;
@@ -1342,7 +1656,7 @@ fn emit_table_or_math_align(
                 row.bottom_rule_sp,
             ));
             pending_top_rule = 0;
-        } else {
+        } else if has_any_rule {
             let rule_sp = row.top_rule_sp.max(row.bottom_rule_sp).max(26214);
             if let Some(last) = visible_rows.last_mut() {
                 last.2 = last.2.max(rule_sp);
@@ -1353,9 +1667,36 @@ fn emit_table_or_math_align(
     }
 
     let row_count = visible_rows.len();
+    // Mark multi-row booktabs headers (all rows up to the first `\midrule` within rows 0..3)
+    // with `<w:tblHeader/>` so split tables repeat their complete column header block.
+    // Never set `<w:tblHeader/>` on borderless layout tables (e.g. multi-col author blocks).
+    let header_rows = if !has_any_rule || row_count <= 1 {
+        0usize
+    } else {
+        let mut h_end = 1usize;
+        for idx in 0..row_count.min(3) {
+            let (_, _, bot_r) = visible_rows[idx];
+            let next_top = visible_rows.get(idx + 1).map(|x| x.1).unwrap_or(0);
+            let row_has_span = visible_rows[idx].0.cells.iter().any(|c| c.colspan > 1);
+            if idx + 1 < row_count && (bot_r > 0 || next_top > 0) {
+                h_end = idx + 1;
+                // If this row was a grouped `\multicolumn` banner (followed by `\cmidrule`),
+                // keep extending to include the sub-header row right beneath it!
+                if row_has_span && idx + 2 < row_count {
+                    continue;
+                }
+                break;
+            }
+            if row_has_span && idx + 2 < row_count {
+                h_end = idx + 2;
+            }
+        }
+        h_end.min(row_count.saturating_sub(1)).min(3)
+    };
+
     for (r_idx, &(row, eff_top_rule, eff_bot_rule)) in visible_rows.iter().enumerate() {
         out.push_str("<w:tr>");
-        if r_idx == 0 {
+        if r_idx < header_rows {
             out.push_str("<w:trPr><w:tblHeader/></w:trPr>");
         }
         let mut emitted_cols = 0usize;
@@ -1406,6 +1747,7 @@ fn emit_table_or_math_align(
                                 cell_font_half_pt,
                                 None,
                                 false,
+                                &[],
                             );
                             emitted_any = true;
                         }
@@ -1420,8 +1762,28 @@ fn emit_table_or_math_align(
                     }
                     ANCHOR_TABLE_START => {
                         if let Some(nested) = arena.tables.get(&hid) {
-                            emit_table_or_math_align(out, nested, arena, rels, in_narrow_col);
-                            emitted_any = true;
+                            if is_inline_cell_stack_table(nested) {
+                                emitted_any |= emit_flattened_cell_stack(
+                                    out,
+                                    nested,
+                                    arena,
+                                    rels,
+                                    cell.align,
+                                    in_narrow_col,
+                                    cell_font_half_pt,
+                                    0,
+                                );
+                            } else {
+                                emit_table_or_math_align(
+                                    out,
+                                    nested,
+                                    arena,
+                                    rels,
+                                    in_narrow_col,
+                                    false,
+                                );
+                                emitted_any = true;
+                            }
                         }
                     }
                     ANCHOR_IMAGE => {
@@ -1638,23 +2000,41 @@ fn build_footnotes_xml(
   </w:footnote>"#,
     );
 
+    let mut auto_num_id = 0u32;
     for &(docx_id, fn_handle) in committed_footnotes {
         out.push_str("<w:footnote w:id=\"");
         out.push_str(&docx_id.to_string());
         out.push_str("\">");
         if let Some(fn_body) = arena.footnotes.get(&fn_handle) {
+            let is_custom = fn_body.custom_mark;
+            if !is_custom {
+                auto_num_id += 1;
+            }
+            let id_str = if is_custom {
+                docx_id.to_string()
+            } else {
+                auto_num_id.to_string()
+            };
             let mut first = true;
             for par_id in &fn_body.par_ids {
                 if let Some(par) = arena.paragraphs.get(par_id) {
+                    if first && is_mark_only_footnote_par(par, arena, &id_str) {
+                        continue;
+                    }
                     out.push_str("<w:p><w:pPr><w:pStyle w:val=\"FootnoteText\"/></w:pPr>");
                     let mut strip_leading_num = false;
+                    let mut clean_custom_prefix = false;
                     if first {
-                        out.push_str("<w:r><w:rPr><w:rStyle w:val=\"FootnoteReference\"/></w:rPr><w:footnoteRef/></w:r><w:r><w:t xml:space=\"preserve\"> </w:t></w:r>");
+                        if !is_custom {
+                            out.push_str("<w:r><w:rPr><w:rStyle w:val=\"FootnoteReference\"/></w:rPr><w:footnoteRef/></w:r><w:r><w:t xml:space=\"preserve\"> </w:t></w:r>");
+                            strip_leading_num = true;
+                        } else {
+                            clean_custom_prefix = true;
+                        }
                         first = false;
-                        strip_leading_num = true;
                     }
-                    let id_str = docx_id.to_string();
-                    for inl in &par.inlines {
+                    let mut seen_custom_sym: Option<String> = None;
+                    for (inl_idx, inl) in par.inlines.iter().enumerate() {
                         if strip_leading_num {
                             match inl {
                                 InlineNode::Text { text, style } => {
@@ -1695,6 +2075,28 @@ fn build_footnotes_xml(
                                     strip_leading_num = false;
                                 }
                             }
+                        } else if clean_custom_prefix {
+                            if let Some(sym) = extract_leading_footnote_mark_token(inl, arena) {
+                                // Drop bogus leading `0` superscript (from `\footnotetext` before `\maketitle`)
+                                // when another mark/text follows, or deduplicate doubled `* *` marks.
+                                let has_next = inl_idx + 1 < par.inlines.len();
+                                if sym == "0" && has_next {
+                                    continue;
+                                }
+                                let norm_sym = if sym == "∗" { "*".to_owned() } else { sym };
+                                if let Some(ref prev) = seen_custom_sym
+                                    && prev == &norm_sym
+                                {
+                                    continue;
+                                }
+                                if matches!(norm_sym.as_str(), "*" | "†" | "‡" | "§" | "¶") {
+                                    seen_custom_sym = Some(norm_sym);
+                                } else {
+                                    clean_custom_prefix = false;
+                                }
+                            } else if !matches!(inl, InlineNode::Text { text, .. } if text.trim().is_empty()) {
+                                clean_custom_prefix = false;
+                            }
                         }
                         emit_inline(&mut out, inl, arena, fn_rels, false, false, None);
                     }
@@ -1712,6 +2114,95 @@ fn build_footnotes_xml(
 
     out.push_str("</w:footnotes>");
     out
+}
+
+fn extract_leading_footnote_mark_token(inl: &InlineNode, arena: &DocumentArena) -> Option<String> {
+    match inl {
+        InlineNode::Text { text, style } => {
+            let t = text.trim();
+            if style.superscript
+                && t.len() <= 3
+                && (t == "0" || matches!(t, "*" | "∗" | "†" | "‡" | "§" | "¶"))
+            {
+                Some(t.to_owned())
+            } else {
+                None
+            }
+        }
+        InlineNode::Math { math_id, .. } => {
+            let m = arena.maths.get(math_id)?;
+            if m.nodes.len() == 1
+                && let crate::math_noad::MathNode::Scripts {
+                    base,
+                    sub: None,
+                    sup: Some(sup),
+                    ..
+                } = &m.nodes[0]
+            {
+                let base_empty = match base.as_ref() {
+                    crate::math_noad::MathNode::Text(s) => s.trim().is_empty(),
+                    crate::math_noad::MathNode::Group(v) => v.is_empty(),
+                    _ => false,
+                };
+                if !base_empty {
+                    return None;
+                }
+                let mut txt = String::new();
+                for n in sup {
+                    match n {
+                        crate::math_noad::MathNode::Text(s)
+                        | crate::math_noad::MathNode::Symbol { text: s, .. } => txt.push_str(s),
+                        _ => return None,
+                    }
+                }
+                let t = txt.trim();
+                if t == "0" || matches!(t, "*" | "∗" | "†" | "‡" | "§" | "¶") {
+                    return Some(t.to_owned());
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn is_mark_only_footnote_par(
+    par: &CapturedParagraph,
+    arena: &DocumentArena,
+    id_str: &str,
+) -> bool {
+    let mut saw_any = false;
+    for inl in &par.inlines {
+        match inl {
+            InlineNode::Text { text, style } => {
+                let t = text.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                saw_any = true;
+                let is_mark = t == id_str
+                    || (style.superscript
+                        && t.len() <= 3
+                        && (t.bytes().all(|b| b.is_ascii_digit())
+                            || matches!(t, "*" | "∗" | "†" | "‡" | "§" | "¶")));
+                if !is_mark {
+                    return false;
+                }
+            }
+            InlineNode::Math { math_id, .. } => {
+                saw_any = true;
+                if !arena
+                    .maths
+                    .get(math_id)
+                    .is_some_and(|m| is_footnote_mark_math(m, id_str))
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    !saw_any || par.inlines.len() <= 2
 }
 
 fn is_footnote_mark_math(math: &crate::math_noad::CapturedMath, id_str: &str) -> bool {

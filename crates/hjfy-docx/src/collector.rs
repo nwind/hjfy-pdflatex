@@ -423,12 +423,19 @@ impl DocxCollector {
         id
     }
 
-    fn register_footnote(&mut self, par_ids: Vec<HandleId>) -> HandleId {
+    fn register_footnote(&mut self, par_ids: Vec<HandleId>, custom_mark: bool) -> HandleId {
         let id = self.alloc_id();
         for &pid in &par_ids {
             self.owned_by_parent.insert((ANCHOR_PAR, pid));
         }
-        self.footnotes.insert(id, CapturedFootnote { id, par_ids });
+        self.footnotes.insert(
+            id,
+            CapturedFootnote {
+                id,
+                par_ids,
+                custom_mark,
+            },
+        );
         id
     }
 
@@ -489,9 +496,50 @@ impl DocxCollector {
                     promote_role_from_bookmarks(par);
                 }
 
-                // Continuation line of a multi-line `\title{Line 1 \\ Line 2}` (e.g. acmart, revtex4):
-                // if a `Heading(1)` without a section/chapter bookmark immediately follows `Title`,
-                // keep it styled as `Title` rather than demoting line 2 to left-aligned `Heading1`.
+                // Promote the very first visible paragraph to `Title` when it uses large display
+                // typography (>= 13pt, e.g. ICML `\icmltitle` or ACMart 2-col title) without a
+                // section/chapter bookmark, so two-column front-matter spans full width cleanly.
+                let has_prior_visible = self.committed.iter().any(|b| match b {
+                    CommittedBlock::Paragraph(pid) => self
+                        .paragraphs
+                        .get(pid)
+                        .is_some_and(|p| !p.is_effectively_empty()),
+                    CommittedBlock::VmodeFootnote(_) => false,
+                    _ => true,
+                });
+                if !has_prior_visible
+                    && let Some(par) = self.paragraphs.get_mut(&handle_id)
+                    && matches!(par.role, BlockRole::Paragraph | BlockRole::Heading(1))
+                    && !par.bookmarks.iter().any(|b| {
+                        b.starts_with("section.")
+                            || b.starts_with("chapter.")
+                            || b.starts_with("subsection.")
+                    })
+                {
+                    let max_hp = par
+                        .inlines
+                        .iter()
+                        .filter_map(|n| match n {
+                            InlineNode::Text { style, .. } => style.font_size_half_pt,
+                            _ => None,
+                        })
+                        .max()
+                        .unwrap_or(0);
+                    let pt = par.plain_text();
+                    let t = pt.trim();
+                    let starts_sec_num = t.chars().next().is_some_and(|c| c.is_ascii_digit());
+                    if !t.is_empty()
+                        && t.chars().count() <= 240
+                        && !starts_sec_num
+                        && (par.role == BlockRole::Heading(1) || max_hp >= 26)
+                    {
+                        par.role = BlockRole::Title;
+                    }
+                }
+
+                // Continuation line of a multi-line `\title{Line 1 \\ Line 2}` (e.g. acmart, revtex4,
+                // icml `\icmltitle`, or `{\large ...}` subtitle lines): keep styled as `Title`
+                // rather than demoting line 2/3 to left-aligned Heading1/Heading2/Paragraph.
                 let prev_is_title = self
                     .committed
                     .iter()
@@ -502,18 +550,29 @@ impl DocxCollector {
                             .get(pid)
                             .filter(|p| !p.is_effectively_empty())
                             .map(|p| p.role == BlockRole::Title),
+                        CommittedBlock::VmodeFootnote(_) => None,
                         _ => Some(false),
                     })
                     .unwrap_or(false);
                 if prev_is_title
                     && let Some(par) = self.paragraphs.get_mut(&handle_id)
-                    && par.role == BlockRole::Heading(1)
                     && !par.bookmarks.iter().any(|b| {
                         b.starts_with("section.")
                             || b.starts_with("chapter.")
                             || b.starts_with("subsection.")
                     })
                 {
+                    let max_hp = par
+                        .inlines
+                        .iter()
+                        .filter_map(|n| match n {
+                            InlineNode::Text { style, .. } => style.font_size_half_pt,
+                            _ => None,
+                        })
+                        .max()
+                        .unwrap_or(0);
+                    let is_title_cont = matches!(par.role, BlockRole::Heading(1) | BlockRole::Heading(2))
+                        || (par.role == BlockRole::Paragraph && max_hp >= 26);
                     let pt = par.plain_text();
                     let t = pt.trim();
                     let starts_sec_num = t
@@ -522,7 +581,7 @@ impl DocxCollector {
                         .is_some_and(|c| c.is_ascii_digit())
                         || t.starts_with("I.")
                         || t.starts_with("I ");
-                    if !t.is_empty() && !starts_sec_num {
+                    if is_title_cont && !t.is_empty() && t.chars().count() <= 180 && !starts_sec_num {
                         par.role = BlockRole::Title;
                     }
                 }
@@ -561,6 +620,9 @@ impl DocxCollector {
             }
             ANCHOR_IMAGE if self.committed_set.insert((ANCHOR_IMAGE, handle_id)) => {
                 self.committed.push(CommittedBlock::Image(handle_id));
+            }
+            ANCHOR_FOOTNOTE if self.committed_set.insert((ANCHOR_FOOTNOTE, handle_id)) => {
+                self.committed.push(CommittedBlock::VmodeFootnote(handle_id));
             }
             _ => {}
         }
@@ -634,10 +696,19 @@ fn classify_block_role(
     let chain = macro_chain;
 
     // 1. Explicit macro call-chain detection (highest accuracy)
-    if has_macro(chain, "@title") || has_macro(chain, "title") {
+    if has_macro(chain, "@title")
+        || has_macro(chain, "title")
+        || has_macro(chain, "icmltitle")
+        || has_macro(chain, "@icmltitle")
+    {
         return BlockRole::Title;
     }
-    if has_macro(chain, "@author") || has_macro(chain, "author") {
+    if has_macro(chain, "@author")
+        || has_macro(chain, "author")
+        || has_macro(chain, "icmlauthor")
+        || has_macro(chain, "icmlaffiliation")
+        || env == "icmlauthorlist"
+    {
         return BlockRole::Author;
     }
     if has_macro(chain, "@date") {
@@ -851,11 +922,34 @@ fn refine_paragraph_post_capture(par: &mut CapturedParagraph, first_is_math_bull
     // that have no leading enum marker or `Item.` bookmark so they don't spawn a bogus number.
     if let BlockRole::ListItem { ordered, level } = par.role {
         if !ordered {
+            let mut stripped_bullet = false;
             if let Some(InlineNode::Text { text, .. }) = par.inlines.first_mut() {
+                let before_len = text.len();
                 let trimmed = text
-                    .trim_start_matches(['•', '–', '-', '*', '◦', '▪', ' '])
+                    .trim_start_matches(['•', '–', '-', '*', '◦', '▪', '‣', '·', ' '])
                     .to_owned();
+                if trimmed.len() < before_len
+                    && text
+                        .trim_start()
+                        .starts_with(['•', '–', '-', '*', '◦', '▪', '‣', '·'])
+                {
+                    stripped_bullet = true;
+                }
                 *text = trimmed;
+            }
+            let has_item_bookmark = par.bookmarks.iter().any(|b| b.starts_with("Item."));
+            if !first_is_math_bullet && !stripped_bullet && !has_item_bookmark {
+                let starts_lower_cont = match par.inlines.first() {
+                    Some(InlineNode::Text { text, .. }) => text
+                        .trim_start()
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_lowercase() || matches!(c, ',' | ';' | ')')),
+                    _ => false,
+                };
+                if starts_lower_cont {
+                    par.role = BlockRole::ListContinuation { level };
+                }
             }
         } else {
             let mut stripped_label = false;
@@ -1213,7 +1307,18 @@ pub fn register_footnote(par_ids: Vec<HandleId>) -> HandleId {
     COLLECTOR
         .get()
         .and_then(|m| m.lock().ok())
-        .map(|mut g| g.register_footnote(par_ids))
+        .map(|mut g| g.register_footnote(par_ids, false))
+        .unwrap_or(0)
+}
+
+pub fn register_vmode_footnote(par_ids: Vec<HandleId>) -> HandleId {
+    if !is_docx_enabled() {
+        return 0;
+    }
+    COLLECTOR
+        .get()
+        .and_then(|m| m.lock().ok())
+        .map(|mut g| g.register_footnote(par_ids, true))
         .unwrap_or(0)
 }
 
