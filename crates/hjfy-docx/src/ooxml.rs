@@ -526,26 +526,42 @@ fn compute_full_width_flags(
     let n = blocks.len();
     let mut full = vec![false; n];
 
-    // 1. Leading Title / Author / Date / front-matter author tables + optional teaser figure & caption
+    // 1. Leading Title / Author / Date / front-matter author tables + optional leading logo or teaser figure & caption
     let mut i = 0;
     let mut saw_title = false;
     while i < n && i < 80 {
-        let is_hdr = match blocks[i] {
-            CommittedBlock::Paragraph(pid) => arena.paragraphs.get(pid).is_some_and(|p| {
-                if p.is_effectively_empty() {
-                    true
-                } else if p.role == BlockRole::Title {
-                    saw_title = true;
-                    true
-                } else {
-                    is_leading_front_matter_par(p, saw_title)
-                }
-            }),
-            CommittedBlock::Table(tid) => arena
-                .tables
-                .get(tid)
-                .is_some_and(|t| is_author_layout_table(t, saw_title)),
-            _ => false,
+        let is_leading_logo_before_title = !saw_title
+            && match blocks[i] {
+                CommittedBlock::Image(_) => true,
+                CommittedBlock::Paragraph(pid) => arena.paragraphs.get(pid).is_some_and(|p| {
+                    !p.inlines.is_empty()
+                        && p.inlines.iter().all(|n| matches!(n, InlineNode::Image { .. }))
+                }),
+                _ => false,
+            }
+            && blocks[i + 1..n.min(i + 6)].iter().any(|b| {
+                matches!(b, CommittedBlock::Paragraph(pid) if arena.paragraphs.get(pid).is_some_and(|p| p.role == BlockRole::Title))
+            });
+        let is_hdr = if is_leading_logo_before_title {
+            true
+        } else {
+            match blocks[i] {
+                CommittedBlock::Paragraph(pid) => arena.paragraphs.get(pid).is_some_and(|p| {
+                    if p.is_effectively_empty() {
+                        true
+                    } else if p.role == BlockRole::Title {
+                        saw_title = true;
+                        true
+                    } else {
+                        is_leading_front_matter_par(p, saw_title)
+                    }
+                }),
+                CommittedBlock::Table(tid) => arena
+                    .tables
+                    .get(tid)
+                    .is_some_and(|t| is_author_layout_table(t, saw_title)),
+                _ => false,
+            }
         };
         if is_hdr {
             if arena.two_column {
@@ -1077,9 +1093,15 @@ fn emit_inline(
         }
         InlineNode::FootnoteRef { footnote_id } => {
             let docx_fn_id = rels.register_footnote(*footnote_id);
-            out.push_str("<w:r><w:rPr><w:rStyle w:val=\"FootnoteReference\"/></w:rPr><w:footnoteReference w:id=\"");
-            out.push_str(&docx_fn_id.to_string());
-            out.push_str("\"/></w:r>");
+            if footnote_uses_custom_mark(*footnote_id, arena) {
+                out.push_str("<w:r><w:rPr><w:rStyle w:val=\"FootnoteReference\"/></w:rPr><w:footnoteReference w:customMarkFollows=\"1\" w:id=\"");
+                out.push_str(&docx_fn_id.to_string());
+                out.push_str("\"/><w:t>&#x200B;</w:t></w:r>");
+            } else {
+                out.push_str("<w:r><w:rPr><w:rStyle w:val=\"FootnoteReference\"/></w:rPr><w:footnoteReference w:id=\"");
+                out.push_str(&docx_fn_id.to_string());
+                out.push_str("\"/></w:r>");
+            }
         }
         InlineNode::Hyperlink { target, children } => {
             let is_external = matches!(target, LinkTarget::External(_));
@@ -2007,7 +2029,7 @@ fn build_footnotes_xml(
         out.push_str(&docx_id.to_string());
         out.push_str("\">");
         if let Some(fn_body) = arena.footnotes.get(&fn_handle) {
-            let is_custom = fn_body.custom_mark;
+            let is_custom = footnote_uses_custom_mark(fn_handle, arena);
             if !is_custom {
                 auto_num_id += 1;
             }
@@ -2115,6 +2137,45 @@ fn build_footnotes_xml(
 
     out.push_str("</w:footnotes>");
     out
+}
+
+fn footnote_uses_custom_mark(fn_handle: HandleId, arena: &DocumentArena) -> bool {
+    let Some(fn_body) = arena.footnotes.get(&fn_handle) else {
+        return false;
+    };
+    if fn_body.custom_mark {
+        return true;
+    }
+    // Horizontal-mode `\blfootnote` / `\whitefootnote` / `\footnotetext[*]{...}`:
+    // detect when the footnote body itself begins with a symbol mark (`*`, `∗`, `†`, `‡`, `§`, `¶`),
+    // either as a superscript math/text token or a literal leading symbol before prose.
+    for par_id in &fn_body.par_ids {
+        let Some(par) = arena.paragraphs.get(par_id) else {
+            continue;
+        };
+        for inl in &par.inlines {
+            if let Some(sym) = extract_leading_footnote_mark_token(inl, arena) {
+                if matches!(sym.as_str(), "*" | "∗" | "†" | "‡" | "§" | "¶") {
+                    return true;
+                }
+                if sym == "0" {
+                    continue;
+                }
+                return false;
+            }
+            match inl {
+                InlineNode::Text { text, .. } => {
+                    let t = text.trim_start();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    return t.starts_with(['*', '∗', '†', '‡', '§', '¶']);
+                }
+                _ => return false,
+            }
+        }
+    }
+    false
 }
 
 fn extract_leading_footnote_mark_token(inl: &InlineNode, arena: &DocumentArena) -> Option<String> {

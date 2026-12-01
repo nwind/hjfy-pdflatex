@@ -532,20 +532,27 @@ impl DocxCollector {
                     return;
                 }
 
-                // Promote the very first visible paragraph to `Title` when it uses display or bold
+                // Promote the very first visible text paragraph to `Title` when it uses display or bold
                 // title typography (>= 13pt, or >= 11.5pt all-bold like `revtex4-2`) without a
                 // numbered section/chapter bookmark, so two-column front-matter spans full width cleanly.
+                // Ignore leading logo/banner images and vmode footnotes before the title.
                 let has_prior_visible = self.committed.iter().any(|b| match b {
-                    CommittedBlock::Paragraph(pid) => self
-                        .paragraphs
-                        .get(pid)
-                        .is_some_and(|p| !p.is_effectively_empty()),
-                    CommittedBlock::VmodeFootnote(_) => false,
+                    CommittedBlock::Paragraph(pid) => self.paragraphs.get(pid).is_some_and(|p| {
+                        !p.is_effectively_empty()
+                            && !p
+                                .inlines
+                                .iter()
+                                .all(|n| matches!(n, InlineNode::Image { .. }))
+                    }),
+                    CommittedBlock::Image(_) | CommittedBlock::VmodeFootnote(_) => false,
                     _ => true,
                 });
                 if !has_prior_visible
                     && let Some(par) = self.paragraphs.get_mut(&handle_id)
-                    && matches!(par.role, BlockRole::Paragraph | BlockRole::Heading(1))
+                    && matches!(
+                        par.role,
+                        BlockRole::Paragraph | BlockRole::Heading(1) | BlockRole::Heading(2)
+                    )
                     && !par.bookmarks.iter().any(|b| {
                         (b.starts_with("section.") && !b.starts_with("section*."))
                             || (b.starts_with("chapter.") && !b.starts_with("chapter*."))
@@ -574,7 +581,7 @@ impl DocxCollector {
                     if !t.is_empty()
                         && t.chars().count() <= 240
                         && !starts_sec_num
-                        && (par.role == BlockRole::Heading(1)
+                        && (matches!(par.role, BlockRole::Heading(1) | BlockRole::Heading(2))
                             || max_hp >= 26
                             || (all_text_bold && max_hp >= 23))
                     {

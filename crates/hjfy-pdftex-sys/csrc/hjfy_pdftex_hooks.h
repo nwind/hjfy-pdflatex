@@ -1948,13 +1948,13 @@ static inline void hjfy_docx_walk_hlist_nodes(
                     uint32_t ch = (uint32_t)zmem[p + 1].hh.b1;
                     hjfy_docx_par_push_char(par_id, ch, 0, tfn, "", "", "", fsize);
                 }
-            } else if (t == 10) { /* glue_node: skip \leaders and \hss inside 0pt \rlap/\llap boxes (depth < 0); keep top-level \SOUL@uleveryspace leaders */
+            } else if (t == 10) { /* glue_node: skip \leaders inside 0pt \rlap/\llap boxes (depth < 0); only treat stretchable zero-width glue (\hss/\hfil) as word space at top level (depth == 0) so `listings` `columns=fixed` `\hbox{\hss c\hss}` doesn't insert spaces between every character */
                 int in_zero_box = (depth < 0);
                 if (!(in_zero_box && zmem[p].hh.b1 >= 100)) {
                     halfword spec = zmem[p + 1].hh.v.LH;
                     if (spec != -268435455L
                         && (zmem[spec + 1].cint >= 65536
-                            || (!in_zero_box && zmem[spec].hh.b0 > 0 && zmem[spec + 2].cint > 0))) {
+                            || (depth == 0 && zmem[spec].hh.b0 > 0 && zmem[spec + 2].cint > 0))) {
                         hjfy_docx_par_push_space(par_id);
                     }
                 }
@@ -2113,6 +2113,10 @@ static inline void hjfy_docx_record_par_start(void) {
 static inline void hjfy_docx_capture_current_par(void) {
     if (!hjfy_docx_enabled() || outputactive) return;
     if (curlist.headfield == curlist.tailfield) return;
+    /* Skip micro-\hsize scratch paragraphs (e.g. soul.sty `\hsize1sp` syllable breaker,
+     * where zeqtb[29906] == hsize): prepending an anchor whatsit alters line breaking
+     * inside `\SOUL@doword` and triggers `! Package soul Error: Reconstruction failed`. */
+    if (zeqtb[29906].cint <= 65536) return;
 
     char env_name[64], macro_chain[256];
     char nfss_fam[32], nfss_ser[32], nfss_shp[32];

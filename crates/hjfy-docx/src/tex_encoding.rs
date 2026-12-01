@@ -47,6 +47,23 @@ pub fn detect_text_encoding(tex_font_name: &str) -> TexTextEncoding {
     TexTextEncoding::Ot1
 }
 
+fn decode_cjk_utf8_subfont(base: &str, b: u8) -> Option<char> {
+    const PREFIXES: &[&str] = &[
+        "gbsnu", "gkaiu", "bsmiu", "bkaiu", "cyberb", "songu", "kaiu", "heiu", "fsu", "minu",
+        "gothu", "mju", "batang", "dotum",
+    ];
+    for pfx in PREFIXES {
+        if let Some(hex) = base.strip_prefix(pfx)
+            && hex.len() == 2
+            && let Ok(plane) = u32::from_str_radix(hex, 16)
+        {
+            let cp = (plane << 8) | (b as u32);
+            return char::from_u32(cp);
+        }
+    }
+    None
+}
+
 fn is_icon_font(lower: &str) -> bool {
     let base = lower.trim_end_matches("#t1");
     base.starts_with("fa5")
@@ -159,6 +176,24 @@ pub fn decode_text_char(cp: u32, is_cjk: bool, tex_font_name: &str) -> Option<St
         return None;
     }
 
+    // CJKutf8 Unicode plane subfonts (`gbsnu20`, `gkaiu20`, `bsmiu20`, `bkaiu20`, `cyberb20`,
+    // `songuXX`, `kaiuXX`, etc.) used by `\begin{CJK}{UTF8}{gbsn}` for punctuation/symbols
+    // like `“` (gbsnu20 + 0x1C -> U+201C) and `”` (gbsnu20 + 0x1D -> U+201D).
+    if let Some(ch) = decode_cjk_utf8_subfont(base, b) {
+        return Some(ch.to_string());
+    }
+
+    // Fourier ornament fonts (`futrorn`, `futroorn`, `futsorn`, `futsoorn`, e.g. `\warning` = 0x31)
+    if base.starts_with("fut") && base.ends_with("orn") {
+        let s = match b {
+            0x31 => "⚠",
+            0x32 => "☞",
+            0x33 => "☜",
+            _ => return None,
+        };
+        return Some(s.to_owned());
+    }
+
     // Text-mode Zapf Dingbats (`pzdr`, `pzd`, e.g. IEEEtran compsoc diamond ornament `\char70`)
     if base.starts_with("pzd") || base.contains("ding") {
         return decode_pzd(b).map(str::to_owned);
@@ -237,6 +272,8 @@ pub fn is_accent_slot(cp: u32, tex_font_name: &str) -> bool {
     let lower = tex_font_name.to_ascii_lowercase();
     let base = lower.trim_end_matches("#t1");
     if is_icon_font(&lower)
+        || decode_cjk_utf8_subfont(base, b).is_some()
+        || (base.starts_with("fut") && base.ends_with("orn"))
         || base.starts_with("umvs")
         || base.starts_with("msam")
         || base.starts_with("lasy")
@@ -798,5 +835,10 @@ mod tests {
         assert_eq!(decode_text_char(0x3D, false, "tcrm1000").as_deref(), Some("−"));
         assert_eq!(decode_text_char(0x5E, false, "tcrm1000").as_deref(), Some("↑"));
         assert_eq!(decode_text_char(0x5F, false, "tcrm1000").as_deref(), Some("↓"));
+        // CJKutf8 subfonts (`gbsnu20`) and Fourier ornaments (`futrorn`)
+        assert_eq!(decode_text_char(0x1C, false, "gbsnu20").as_deref(), Some("“"));
+        assert_eq!(decode_text_char(0x1D, false, "gbsnu20").as_deref(), Some("”"));
+        assert!(!is_accent_slot(0x14, "gbsnu20"));
+        assert_eq!(decode_text_char(0x31, false, "futrorn").as_deref(), Some("⚠"));
     }
 }
