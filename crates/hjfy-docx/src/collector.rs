@@ -496,9 +496,45 @@ impl DocxCollector {
                     promote_role_from_bookmarks(par);
                 }
 
-                // Promote the very first visible paragraph to `Title` when it uses large display
-                // typography (>= 13pt, e.g. ICML `\icmltitle` or ACMart 2-col title) without a
-                // section/chapter bookmark, so two-column front-matter spans full width cleanly.
+                // Route NeurIPS `@noticebox` float notices (`Preprint.`, `Preprint. Under review.`,
+                // `39th Conference on Neural Information Processing Systems...`) into custom-mark
+                // Page 1 Word footnotes so they never interrupt Section 1 Introduction mid-body.
+                let is_noticebox_par = self.paragraphs.get(&handle_id).is_some_and(|par| {
+                    if par.bookmarks.iter().any(|b| b.starts_with("noticebox"))
+                        || par.env_name.to_ascii_lowercase().contains("notice")
+                    {
+                        return true;
+                    }
+                    let pt = par.plain_text();
+                    let t = pt.trim();
+                    let max_hp = par
+                        .inlines
+                        .iter()
+                        .filter_map(|n| match n {
+                            InlineNode::Text { style, .. } => style.font_size_half_pt,
+                            _ => None,
+                        })
+                        .max()
+                        .unwrap_or(20);
+                    par.role == BlockRole::Paragraph
+                        && max_hp <= 18
+                        && (matches!(
+                            t,
+                            "Preprint." | "Preprint. Under review." | "Under review."
+                        ) || (t.len() <= 120
+                            && t.contains("Conference on Neural Information Processing Systems")))
+                });
+                if is_noticebox_par {
+                    let fn_id = self.register_footnote(vec![handle_id], true);
+                    if self.committed_set.insert((ANCHOR_FOOTNOTE, fn_id)) {
+                        self.committed.push(CommittedBlock::VmodeFootnote(fn_id));
+                    }
+                    return;
+                }
+
+                // Promote the very first visible paragraph to `Title` when it uses display or bold
+                // title typography (>= 13pt, or >= 11.5pt all-bold like `revtex4-2`) without a
+                // numbered section/chapter bookmark, so two-column front-matter spans full width cleanly.
                 let has_prior_visible = self.committed.iter().any(|b| match b {
                     CommittedBlock::Paragraph(pid) => self
                         .paragraphs
@@ -511,8 +547,8 @@ impl DocxCollector {
                     && let Some(par) = self.paragraphs.get_mut(&handle_id)
                     && matches!(par.role, BlockRole::Paragraph | BlockRole::Heading(1))
                     && !par.bookmarks.iter().any(|b| {
-                        b.starts_with("section.")
-                            || b.starts_with("chapter.")
+                        (b.starts_with("section.") && !b.starts_with("section*."))
+                            || (b.starts_with("chapter.") && !b.starts_with("chapter*."))
                             || b.starts_with("subsection.")
                     })
                 {
@@ -525,13 +561,22 @@ impl DocxCollector {
                         })
                         .max()
                         .unwrap_or(0);
+                    let all_text_bold = par.inlines.iter().any(|n| {
+                        matches!(n, InlineNode::Text { style, text } if style.bold && !text.trim().is_empty())
+                    }) && par.inlines.iter().all(|n| match n {
+                        InlineNode::Text { style, text } => style.bold || text.trim().is_empty(),
+                        InlineNode::Math { .. } => true,
+                        _ => false,
+                    });
                     let pt = par.plain_text();
                     let t = pt.trim();
                     let starts_sec_num = t.chars().next().is_some_and(|c| c.is_ascii_digit());
                     if !t.is_empty()
                         && t.chars().count() <= 240
                         && !starts_sec_num
-                        && (par.role == BlockRole::Heading(1) || max_hp >= 26)
+                        && (par.role == BlockRole::Heading(1)
+                            || max_hp >= 26
+                            || (all_text_bold && max_hp >= 23))
                     {
                         par.role = BlockRole::Title;
                     }

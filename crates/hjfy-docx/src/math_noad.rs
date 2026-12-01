@@ -38,6 +38,7 @@ pub const MATH_OP_TABLE_REF: u8 = 31; // a=tbl_id (captured \halign inside math:
 pub const MATH_OP_MATH_REF: u8 = 32; // a=math_id (nested inline math inside sub_box: fleqn equation, \boxed, \colorbox)
 pub const MATH_OP_GROUPCHR_START: u8 = 33; // a=0 underbrace (⏟), a=1 overbrace (⏞)
 pub const MATH_OP_GROUPCHR_END: u8 = 34;
+pub const MATH_OP_RADICAL_JOIN: u8 = 35; // joins preceding \rootbox degree with following \sqrt{}
 
 /// High-level semantic Math AST ready for OMML emission.
 #[derive(Debug, Clone, PartialEq)]
@@ -95,6 +96,8 @@ pub enum MathNode {
     /// Reference to a nested `CapturedMath` inside a math `sub_box` (e.g. `amsmath` `[fleqn]`
     /// `\begin{equation}` wrapper `\hbox{$\displaystyle ...$ (8)}`, `\boxed{...}`, `\colorbox`).
     MathRef(u32),
+    /// Internal marker emitted between LaTeX `\r@@t`'s raised `\rootbox` degree and its `\sqrt{...}`.
+    RadicalJoin,
 }
 
 /// Complete captured math formula (inline or display).
@@ -384,6 +387,9 @@ impl MathTreeBuilder {
                 if let Some(BuilderFrame::GroupChr { is_over, base }) = self.stack.pop() {
                     self.push_node(MathNode::GroupChr { base, is_over });
                 }
+            }
+            MATH_OP_RADICAL_JOIN => {
+                self.push_node(MathNode::RadicalJoin);
             }
             MATH_OP_LEFT_DELIM => {
                 let left = decode_delimiter(s, (a & 0xFF) as u8, (b & 0xFF) as u8);

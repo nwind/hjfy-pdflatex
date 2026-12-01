@@ -130,12 +130,27 @@ pub fn decode_text_char(cp: u32, is_cjk: bool, tex_font_name: &str) -> Option<St
         return Some(s.to_owned());
     }
 
-    // Text-mode FontAwesome envelope icons (`FontAwesome--fontawesometwo` 0x51/0x52, `fontawesomeone` 0x10)
-    if base.contains("fontawesometwo") && matches!(b, 0x51 | 0x52) {
-        return Some("✉".to_owned());
+    // Text-mode FontAwesome common semantic icons (`FontAwesome--fontawesometwo` / `fontawesomeone`)
+    if base.contains("fontawesometwo") {
+        let s = match b {
+            0x51 | 0x52 => Some("✉"),                    // \faEnvelopeO / \faEnvelope
+            0x1A | 0x1D | 0xCB..=0xCD => Some("✓"),      // \faCheck* / \faCheckCircle*
+            0xE9..=0xEB => Some("✗"),                    // \faTimes / \faTimesCircle*
+            _ => None,
+        };
+        if let Some(sym) = s {
+            return Some(sym.to_owned());
+        }
     }
-    if base.contains("fontawesomeone") && b == 0x10 {
-        return Some("✉".to_owned());
+    if base.contains("fontawesomeone") {
+        let s = match b {
+            0x10 => Some("✉"), // \faEnvelopeSquare
+            0xC4 => Some("✓"), // \faCheckO
+            _ => None,
+        };
+        if let Some(sym) = s {
+            return Some(sym.to_owned());
+        }
     }
 
     // Skip proprietary icon fonts (FontAwesome5, Academicons, bbding) so PUA

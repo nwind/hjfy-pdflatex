@@ -38,11 +38,32 @@ pub struct DecodedMathChar {
 pub fn decode_math_char(tex_font_name: &str, code: u8, fam: u8) -> DecodedMathChar {
     let lower = tex_font_name.to_ascii_lowercase();
 
-    // 1. Blackboard bold (AMS msbm, bbm, dsrom, mathpazo fplmbb)
-    if (lower.starts_with("msbm")
-        || lower.contains("bbm")
+    // 1a. Blackboard bold alphanumeric fonts (`bbm`, `dsrom`, `dsss`, `bbold`, `fplmbb`):
+    // these use ASCII digit/letter slots (e.g. '1' = 0x31 -> 𝟙 U+1D7D9), NOT AMS `msbm`
+    // symbol slots (where 0x31 is ∦)! Must run BEFORE `msbm`.
+    if lower.starts_with("bbm")
+        || lower.starts_with("dsrom")
+        || lower.starts_with("dsss")
+        || lower.starts_with("bbold")
         || lower.contains("mbb")
-        || lower.contains("dsrom"))
+    {
+        if code.is_ascii_digit() {
+            let ds_digit = char::from_u32(0x1D7D8 + u32::from(code - b'0')).unwrap_or('1');
+            return DecodedMathChar {
+                text: ds_digit.to_string(),
+                variant: MathVariant::Plain,
+            };
+        }
+        if code.is_ascii_alphabetic() {
+            return DecodedMathChar {
+                text: char::from(code).to_string(),
+                variant: MathVariant::DoubleStruck,
+            };
+        }
+    }
+
+    // 1b. AMS Blackboard bold & extra symbols (`msbm`)
+    if lower.starts_with("msbm")
         && let Some(s) = decode_msbm(code)
     {
         let variant = if code.is_ascii_uppercase() || code == 0x7C {

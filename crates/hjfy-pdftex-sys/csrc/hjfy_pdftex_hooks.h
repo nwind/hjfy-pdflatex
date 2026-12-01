@@ -1182,10 +1182,13 @@ static inline void hjfy_docx_extract_box_text_rec(halfword p, char *buf, size_t 
                 || strncmp(tfn, "fa5", 3) == 0 || strncmp(tfn, "fa6", 3) == 0
                 || strncmp(tfn, "fa7", 3) == 0 || strncmp(tfn, "academicons", 11) == 0) {
                 uint32_t sym = 0;
-                if (strstr(tfn, "fontawesometwo") != NULL && (ch == 0x51 || ch == 0x52)) {
-                    sym = 0x2709; /* ✉ \faEnvelopeO / \faEnvelope */
-                } else if (strstr(tfn, "fontawesomeone") != NULL && ch == 0x10) {
-                    sym = 0x2709; /* ✉ \faEnvelopeSquare */
+                if (strstr(tfn, "fontawesometwo") != NULL) {
+                    if (ch == 0x51 || ch == 0x52) sym = 0x2709; /* ✉ \faEnvelopeO / \faEnvelope */
+                    else if (ch == 0x1A || ch == 0x1D || ch == 0xCB || ch == 0xCC || ch == 0xCD) sym = 0x2713; /* ✓ */
+                    else if (ch == 0xE9 || ch == 0xEA || ch == 0xEB) sym = 0x2717; /* ✗ */
+                } else if (strstr(tfn, "fontawesomeone") != NULL) {
+                    if (ch == 0x10) sym = 0x2709; /* ✉ \faEnvelopeSquare */
+                    else if (ch == 0xC4) sym = 0x2713; /* ✓ \faCheckO */
                 }
                 if (sym != 0) {
                     hjfy_docx_append_utf8_buf(sym, buf, pos, cap);
@@ -1232,7 +1235,7 @@ static inline void hjfy_docx_extract_box_text_rec(halfword p, char *buf, size_t 
                 hjfy_docx_append_utf8_buf(HJFY_NODE_CP(p), buf, pos, cap);
             } else if (t == 10) { /* glue_node */
                 halfword spec = zmem[p + 1].hh.v.LH;
-                if (spec != -268435455L && zmem[spec + 1].cint > 65536 && *pos > 0 && buf[*pos - 1] != ' ') {
+                if (spec != -268435455L && zmem[spec + 1].cint > 65536 && (*pos == 0 || buf[*pos - 1] != ' ')) {
                     hjfy_docx_append_utf8_buf(' ', buf, pos, cap);
                 }
             }
@@ -1482,10 +1485,28 @@ static inline void hjfy_docx_walk_noad_scripts(uint32_t math_id, halfword q, sma
 
 static inline void hjfy_docx_walk_mlist(uint32_t math_id, halfword q, smallnumber style, int depth) {
     if (depth > 24) return;
+    int prev_was_raised_box = 0;
     while (q != -268435455L) {
         if (q >= himemmin) break;
         quarterword t = zmem[q].hh.b0;
+        int cur_is_raised_box = 0;
         switch (t) {
+        case 10: { /* glue_node: explicit math spacing (\quad, \qquad, \ , \enspace) */
+            halfword spec = zmem[q + 1].hh.v.LH;
+            if (spec != -268435455L && zmem[spec + 1].cint >= 131072) {
+                hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_TEXT, 0, 0, " ", 1);
+            }
+            break;
+        }
+        case 11: { /* kern_node: detect LaTeX `\r@@t` negative \mkern after raised \rootbox, or wide space kern */
+            scaled kw = zmem[q + 1].cint;
+            if (prev_was_raised_box && kw < -65536) {
+                hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_RADICAL_JOIN, 0, 0, NULL, 0);
+            } else if (kw >= 196608) {
+                hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_TEXT, 0, 0, " ", 1);
+            }
+            break;
+        }
         case 14: /* style_node */
             style = zmem[q].hh.b1;
             break;
@@ -1510,6 +1531,12 @@ static inline void hjfy_docx_walk_mlist(uint32_t math_id, halfword q, smallnumbe
         case 21: /* close_noad */
         case 22: /* punct_noad */
         case 23: /* inner_noad */
+            if (t == 16 && zmem[q + 1].hh.v.RH == 2) {
+                halfword box = zmem[q + 1].hh.v.LH;
+                if (box != -268435455L && box < himemmin && zmem[box + 4].cint < 0) {
+                    cur_is_raised_box = 1;
+                }
+            }
             if (t == 17) {
                 hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_OP_LIMITS, (uint32_t)zmem[q].hh.b1, 0, NULL, 0);
             }
@@ -1602,6 +1629,7 @@ static inline void hjfy_docx_walk_mlist(uint32_t math_id, halfword q, smallnumbe
         default:
             break;
         }
+        prev_was_raised_box = cur_is_raised_box;
         q = zmem[q].hh.v.RH;
     }
 }

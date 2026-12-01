@@ -204,7 +204,8 @@ typedef enum {
     HJFY_MATH_OP_TABLE_REF        = 31,
     HJFY_MATH_OP_MATH_REF         = 32,
     HJFY_MATH_OP_GROUPCHR_START   = 33,
-    HJFY_MATH_OP_GROUPCHR_END     = 34
+    HJFY_MATH_OP_GROUPCHR_END     = 34,
+    HJFY_MATH_OP_RADICAL_JOIN     = 35
 } HjfyMathOpTag;
 
 int      hjfy_docx_enabled(void);

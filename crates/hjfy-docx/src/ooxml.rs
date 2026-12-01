@@ -529,7 +529,7 @@ fn compute_full_width_flags(
     // 1. Leading Title / Author / Date / front-matter author tables + optional teaser figure & caption
     let mut i = 0;
     let mut saw_title = false;
-    while i < n && i < 24 {
+    while i < n && i < 80 {
         let is_hdr = match blocks[i] {
             CommittedBlock::Paragraph(pid) => arena.paragraphs.get(pid).is_some_and(|p| {
                 if p.is_effectively_empty() {
@@ -666,6 +666,7 @@ fn estimate_math_nodes_width(nodes: &[crate::math_noad::MathNode], arena: &Docum
             crate::math_noad::MathNode::TableRef(tid) => {
                 w += estimate_math_table_max_row_width(*tid, arena, depth + 1);
             }
+            crate::math_noad::MathNode::RadicalJoin => {}
         }
     }
     w

@@ -394,6 +394,19 @@ fn emit_nodes_rec(
                 }
             }
         }
+        // Join LaTeX `\sqrt[n]{x}` (`\r@@t`: raised `\rootbox` + `RadicalJoin` + `\sqrt{x}`).
+        if i + 2 < nodes.len()
+            && matches!(nodes[i + 1], MathNode::RadicalJoin)
+            && let Some(radicand) = extract_degreeless_radicand(&nodes[i + 2], arena, 0)
+        {
+            out.push_str("<m:rad><m:deg>");
+            emit_node(out, &nodes[i], false, arena);
+            out.push_str("</m:deg><m:e>");
+            emit_nodes(out, radicand, false, arena);
+            out.push_str("</m:e></m:rad>");
+            i += 3;
+            continue;
+        }
         // Pair TeX `\big`/`\Big`/`\bigg`/`\Bigg` empty `\left<d>\vbox{}\right.` delimiters
         // (including closing delimiters carrying sub/superscripts like `\Big|^\beta` or
         // `\Big)^{1/\beta}`) into native stretching OMML `<m:d>` groups.
@@ -529,6 +542,34 @@ fn fuse_not_relation(rel: &str, allow_pipe: bool) -> Option<&'static str> {
         "⇒" => Some("⇏"),
         "⇐" => Some("⇍"),
         "⇔" => Some("⇎"),
+        _ => None,
+    }
+}
+
+fn extract_degreeless_radicand<'a>(
+    node: &'a MathNode,
+    arena: Option<&'a DocumentArena>,
+    depth: u8,
+) -> Option<&'a [MathNode]> {
+    if depth > 4 {
+        return None;
+    }
+    match node {
+        MathNode::Radical {
+            radicand,
+            degree: None,
+        } => Some(radicand.as_slice()),
+        MathNode::Group(children) if children.len() == 1 => {
+            extract_degreeless_radicand(&children[0], arena, depth + 1)
+        }
+        MathNode::MathRef(mid) => {
+            let m = arena?.maths.get(mid)?;
+            if m.nodes.len() == 1 {
+                extract_degreeless_radicand(&m.nodes[0], arena, depth + 1)
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -907,6 +948,7 @@ fn emit_node(
                 emit_nodes_rec(out, &nested.nodes, is_display, arena, 1);
             }
         }
+        MathNode::RadicalJoin => {}
     }
 }
 
