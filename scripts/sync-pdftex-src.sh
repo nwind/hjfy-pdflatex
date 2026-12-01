@@ -25,7 +25,9 @@ fi
 
 if [[ ! -d "${ROOT_DIR}/tmp/texlive-20260301-source" ]]; then
   echo "[sync-pdftex-src] Extracting ${TL_TARBALL}..."
-  tar -xf "${ROOT_DIR}/tmp/${TL_TARBALL}" -C "${ROOT_DIR}/tmp"
+  # Exclude utils/asymptote/LspCpp which contains 3 dangling symlinks in upstream
+  # TeX Live 2026 that cause MSYS2 tar on Windows to abort extraction.
+  tar --exclude='*/utils/asymptote/LspCpp' -xf "${ROOT_DIR}/tmp/${TL_TARBALL}" -C "${ROOT_DIR}/tmp"
 fi
 
 rm -rf "${ROOT_DIR}/tmp/tl-build"
