@@ -55,7 +55,7 @@ cd "${ROOT_DIR}/tmp/tl-build"
   --disable-tex --disable-etex --disable-xetex \
   --disable-luatex --disable-luahbtex --disable-luajittex --disable-luajithbtex \
   --disable-ptex --disable-eptex --disable-uptex --disable-euptex \
-  --disable-aleph --disable-hitex \
+  --disable-aleph --disable-hitex --disable-texprof \
   --disable-mp --disable-pmp --disable-upmp \
   --disable-mf --disable-mf-nowin --disable-mflua --disable-mfluajit \
   --disable-web-progs --disable-synctex \
