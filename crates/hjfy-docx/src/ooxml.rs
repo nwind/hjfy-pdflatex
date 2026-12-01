@@ -1134,6 +1134,14 @@ fn emit_inline(
                     emit_text_run(out, &url_text, &style, false, false, size_override);
                 } else if let Some(ul_text) = try_extract_plain_underline_text(math) {
                     emit_underlined_text_run(out, &ul_text, size_override);
+                } else if let Some(script) = try_extract_plain_empty_base_script(math, arena) {
+                    emit_plain_script_run(
+                        out,
+                        &script,
+                        suppress_explicit_bold_size,
+                        false,
+                        size_override,
+                    );
                 } else {
                     emit_inline_omml(out, math, Some(arena));
                 }
@@ -1191,6 +1199,16 @@ fn emit_inline(
                                     ..Default::default()
                                 };
                                 emit_text_run(out, &url_text, &style, false, true, size_override);
+                            } else if let Some(script) =
+                                try_extract_plain_empty_base_script(math, arena)
+                            {
+                                emit_plain_script_run(
+                                    out,
+                                    &script,
+                                    suppress_explicit_bold_size,
+                                    true,
+                                    size_override,
+                                );
                             } else {
                                 emit_inline_omml(out, math, Some(arena));
                             }
@@ -1334,6 +1352,327 @@ fn try_extract_plain_underline_text(math: &crate::math_noad::CapturedMath) -> Op
         }
     }
     if buf.is_empty() { None } else { Some(buf) }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PlainEmptyBaseScript {
+    text: String,
+    is_sup: bool,
+    bold: bool,
+    italic: bool,
+}
+
+fn emit_plain_script_run(
+    out: &mut String,
+    script: &PlainEmptyBaseScript,
+    suppress_explicit_bold_size: bool,
+    is_hyperlink: bool,
+    size_override: Option<u32>,
+) {
+    let style = RunStyle {
+        bold: script.bold,
+        italic: script.italic,
+        superscript: script.is_sup,
+        subscript: !script.is_sup,
+        ..Default::default()
+    };
+    emit_text_run(
+        out,
+        &script.text,
+        &style,
+        suppress_explicit_bold_size,
+        is_hyperlink,
+        size_override,
+    );
+}
+
+/// Detects standalone inline empty-base superscript/subscript math such as author affiliation
+/// markers (`$^{1,*}$`, `$^1$`, `$^{\dagger}$`, `\textsuperscript{1,*}`) or chemical/text
+/// subscripts (`H$_2$O`, `\textsubscript{max}`) whose script consists purely of plain text,
+/// digits, punctuation, or footnote/author symbols. Degrading these to native Word
+/// `<w:vertAlign w:val="superscript|subscript"/>` runs prevents Word/WPS from showing a
+/// dotted `<m:e/>` placeholder box (`⬚`) and eliminates extra spacing gaps.
+fn try_extract_plain_empty_base_script(
+    math: &crate::math_noad::CapturedMath,
+    arena: &DocumentArena,
+) -> Option<PlainEmptyBaseScript> {
+    if math.is_display {
+        return None;
+    }
+    let single = extract_single_non_empty_math_node(&math.nodes, arena, 0)?;
+    let crate::math_noad::MathNode::Scripts {
+        base,
+        sub,
+        sup,
+        limits_mode,
+    } = single
+    else {
+        return None;
+    };
+    if *limits_mode == 0x81 || !is_math_node_empty(base, arena, 0) {
+        return None;
+    }
+    let (script_nodes, is_sup) = match (sub.as_deref(), sup.as_deref()) {
+        (None, Some(sp)) => (sp, true),
+        (Some(sb), None) => (sb, false),
+        _ => return None,
+    };
+
+    let mut state = PlainScriptCollectState::default();
+    if !collect_plain_script_text(script_nodes, arena, &mut state, 0) {
+        return None;
+    }
+    if state.text.trim().is_empty() {
+        return None;
+    }
+    Some(PlainEmptyBaseScript {
+        text: state.text,
+        is_sup,
+        bold: state.saw_bold && !state.saw_non_bold,
+        italic: state.saw_explicit_italic && !state.saw_non_italic,
+    })
+}
+
+fn extract_single_non_empty_math_node<'a>(
+    nodes: &'a [crate::math_noad::MathNode],
+    arena: &'a DocumentArena,
+    depth: u8,
+) -> Option<&'a crate::math_noad::MathNode> {
+    if depth > 4 {
+        return None;
+    }
+    let mut found: Option<&crate::math_noad::MathNode> = None;
+    for node in nodes {
+        if is_math_node_empty(node, arena, depth) {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some(node);
+    }
+    match found? {
+        crate::math_noad::MathNode::Group(children) => {
+            extract_single_non_empty_math_node(children, arena, depth + 1)
+        }
+        crate::math_noad::MathNode::MathRef(mid) => {
+            let nested = arena.maths.get(mid)?;
+            extract_single_non_empty_math_node(&nested.nodes, arena, depth + 1)
+        }
+        other => Some(other),
+    }
+}
+
+fn is_math_node_empty(
+    node: &crate::math_noad::MathNode,
+    arena: &DocumentArena,
+    depth: u8,
+) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    match node {
+        crate::math_noad::MathNode::Text(s) => s.trim().is_empty(),
+        crate::math_noad::MathNode::Symbol { text, .. } => text.is_empty(),
+        crate::math_noad::MathNode::Group(children) => {
+            children.iter().all(|c| is_math_node_empty(c, arena, depth + 1))
+        }
+        crate::math_noad::MathNode::MathRef(mid) => arena
+            .maths
+            .get(mid)
+            .is_none_or(|m| m.nodes.iter().all(|c| is_math_node_empty(c, arena, depth + 1))),
+        _ => false,
+    }
+}
+
+#[derive(Default)]
+struct PlainScriptCollectState {
+    text: String,
+    saw_bold: bool,
+    saw_non_bold: bool,
+    saw_explicit_italic: bool,
+    saw_non_italic: bool,
+}
+
+fn collect_plain_script_text(
+    nodes: &[crate::math_noad::MathNode],
+    arena: &DocumentArena,
+    state: &mut PlainScriptCollectState,
+    depth: u8,
+) -> bool {
+    use crate::math_font_map::MathVariant;
+    use crate::math_noad::MathNode;
+
+    if depth > 4 {
+        return false;
+    }
+    for node in nodes {
+        match node {
+            MathNode::Text(t) => {
+                for ch in t.chars() {
+                    if !is_plain_script_char(ch) {
+                        return false;
+                    }
+                    state.text.push(normalize_plain_script_char(ch));
+                }
+                if !t.trim().is_empty() {
+                    state.saw_non_bold = true;
+                    state.saw_non_italic = true;
+                }
+            }
+            MathNode::Symbol {
+                text,
+                variant,
+                is_large_op,
+                ..
+            } => {
+                if *is_large_op
+                    || matches!(
+                        variant,
+                        MathVariant::DoubleStruck | MathVariant::Script | MathVariant::Fraktur
+                    )
+                {
+                    return false;
+                }
+                for ch in text.chars() {
+                    if !is_plain_script_char(ch) {
+                        return false;
+                    }
+                    state.text.push(normalize_plain_script_char(ch));
+                }
+                if !text.trim().is_empty() {
+                    match variant {
+                        MathVariant::Bold => {
+                            state.saw_bold = true;
+                            state.saw_non_italic = true;
+                        }
+                        MathVariant::Italic => {
+                            state.saw_explicit_italic = true;
+                            state.saw_non_bold = true;
+                        }
+                        MathVariant::BoldItalic => {
+                            state.saw_bold = true;
+                            state.saw_explicit_italic = true;
+                        }
+                        _ => {
+                            state.saw_non_bold = true;
+                            state.saw_non_italic = true;
+                        }
+                    }
+                }
+            }
+            MathNode::Group(children) => {
+                if !collect_plain_script_text(children, arena, state, depth + 1) {
+                    return false;
+                }
+            }
+            MathNode::MathRef(mid) => {
+                let Some(nested) = arena.maths.get(mid) else {
+                    return false;
+                };
+                if !collect_plain_script_text(&nested.nodes, arena, state, depth + 1) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn normalize_plain_script_char(ch: char) -> char {
+    match ch {
+        // TeX math-mode `*` decodes from `cmsy` 0x03 to U+2217 (`∗`), which Times New Roman
+        // lacks; map back to standard ASCII `*` for clean native Word text rendering.
+        '∗' => '*',
+        other => other,
+    }
+}
+
+fn is_plain_script_char(ch: char) -> bool {
+    let cp = ch as u32;
+    if (0x1D400..=0x1D7FF).contains(&cp) {
+        // Mathematical Alphanumeric Symbols (e.g. blackboard-bold digits `𝟙`) should remain in OMML.
+        return false;
+    }
+    ch.is_alphanumeric()
+        || matches!(
+            ch,
+            ' ' | '\u{00A0}'
+                | '\u{2009}'
+                | ','
+                | '.'
+                | ';'
+                | ':'
+                | '-'
+                | '–'
+                | '—'
+                | '−'
+                | '+'
+                | '/'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '*'
+                | '∗'
+                | '⋆'
+                | '†'
+                | '‡'
+                | '§'
+                | '¶'
+                | '✉'
+                | '★'
+                | '☆'
+                | '✦'
+                | '✧'
+                | '✱'
+                | '✽'
+                | '♠'
+                | '♡'
+                | '♢'
+                | '♣'
+                | '♤'
+                | '♥'
+                | '♦'
+                | '♧'
+                | '⋄'
+                | '◊'
+                | '◇'
+                | '◆'
+                | '△'
+                | '▲'
+                | '▽'
+                | '▼'
+                | '○'
+                | '●'
+                | '□'
+                | '■'
+                | '•'
+                | '°'
+                | '∘'
+                | '♯'
+                | '♭'
+                | '♮'
+                | '#'
+                | '@'
+                | '&'
+                | '%'
+                | '!'
+                | '?'
+                | '~'
+                | '|'
+                | '‖'
+                | '✓'
+                | '✗'
+                | '⊤'
+                | '⊥'
+                | '′'
+                | '″'
+                | '™'
+                | '®'
+                | '©'
+        )
 }
 
 fn emit_author_layout_table_contents(
@@ -2550,5 +2889,124 @@ mod tests {
             math_only.push_op(MATH_OP_SYMBOL, ch as u32, (16 << 8) | 1, "cmmi10");
         }
         assert_eq!(try_extract_url_math_text(&math_only.finish(), false), None);
+    }
+
+    #[test]
+    fn degrades_plain_empty_base_inline_scripts_to_native_vert_align() {
+        use crate::math_noad::{
+            MATH_OP_FRAC_DEN, MATH_OP_FRAC_END, MATH_OP_FRAC_START, MATH_OP_SUB_END,
+            MATH_OP_SUB_START, MATH_OP_SUP_END, MATH_OP_SUP_START, MATH_OP_TEXT,
+        };
+
+        let mut arena = DocumentArena::default();
+
+        // 1. $^{1,*}$ -> native Word superscript run "1,*" (normalizing U+2217 `∗` to `*`)
+        let mut b1 = MathTreeBuilder::new(10, false);
+        b1.push_op(MATH_OP_SUP_START, 0, 0, "");
+        b1.push_op(MATH_OP_SYMBOL, b'1' as u32, 16 << 8, "cmr10");
+        b1.push_op(MATH_OP_SYMBOL, 0x3B, (22 << 8) | 1, "cmmi10"); // `,`
+        b1.push_op(MATH_OP_SYMBOL, 0x03, (18 << 8) | 2, "cmsy10"); // `∗`
+        b1.push_op(MATH_OP_SUP_END, 0, 0, "");
+        let m1 = b1.finish();
+        assert_eq!(
+            try_extract_plain_empty_base_script(&m1, &arena),
+            Some(PlainEmptyBaseScript {
+                text: "1,*".to_owned(),
+                is_sup: true,
+                bold: false,
+                italic: false,
+            })
+        );
+        arena.maths.insert(10, m1);
+
+        let mut rels = RelRegistry::new();
+        let mut xml = String::new();
+        emit_inline(
+            &mut xml,
+            &InlineNode::Math {
+                math_id: 10,
+                is_display: false,
+            },
+            &arena,
+            &mut rels,
+            false,
+            false,
+            None,
+        );
+        assert_eq!(
+            xml,
+            "<w:r><w:rPr><w:vertAlign w:val=\"superscript\"/></w:rPr><w:t xml:space=\"preserve\">1,*</w:t></w:r>"
+        );
+
+        // 2. $^{\dagger}$ and \textsuperscript{1,a,✉} -> native superscript
+        let mut b2 = MathTreeBuilder::new(11, false);
+        b2.push_op(MATH_OP_SUP_START, 0, 0, "");
+        b2.push_op(MATH_OP_SYMBOL, 0x79, (18 << 8) | 2, "cmsy10"); // `†`
+        b2.push_op(MATH_OP_SUP_END, 0, 0, "");
+        assert_eq!(
+            try_extract_plain_empty_base_script(&b2.finish(), &arena).map(|s| (s.text, s.is_sup)),
+            Some(("†".to_owned(), true))
+        );
+
+        let mut b3 = MathTreeBuilder::new(12, false);
+        b3.push_op(MATH_OP_SUP_START, 0, 0, "");
+        b3.push_op(MATH_OP_TEXT, 0, 0, "1,a,✉");
+        b3.push_op(MATH_OP_SUP_END, 0, 0, "");
+        assert_eq!(
+            try_extract_plain_empty_base_script(&b3.finish(), &arena).map(|s| (s.text, s.is_sup)),
+            Some(("1,a,✉".to_owned(), true))
+        );
+
+        // 3. $_2$ -> native subscript
+        let mut b4 = MathTreeBuilder::new(13, false);
+        b4.push_op(MATH_OP_SUB_START, 0, 0, "");
+        b4.push_op(MATH_OP_SYMBOL, b'2' as u32, 16 << 8, "cmr10");
+        b4.push_op(MATH_OP_SUB_END, 0, 0, "");
+        assert_eq!(
+            try_extract_plain_empty_base_script(&b4.finish(), &arena).map(|s| (s.text, s.is_sup)),
+            Some(("2".to_owned(), false))
+        );
+
+        // 4. Non-empty base $x^2$, multi-node ${}^{14}\mathrm{C}$, stacked ${}_a^b$,
+        //    nested fraction $^{\frac{1}{2}}$, and blackboard-bold $^{\mathbb{R}}$ must stay OMML
+        let mut non_empty = MathTreeBuilder::new(14, false);
+        non_empty.push_op(MATH_OP_SYMBOL, b'x' as u32, (16 << 8) | 1, "cmmi10");
+        non_empty.push_op(MATH_OP_SUP_START, 0, 0, "");
+        non_empty.push_op(MATH_OP_SYMBOL, b'2' as u32, 16 << 8, "cmr10");
+        non_empty.push_op(MATH_OP_SUP_END, 0, 0, "");
+        assert_eq!(try_extract_plain_empty_base_script(&non_empty.finish(), &arena), None);
+
+        let mut isotope = MathTreeBuilder::new(15, false);
+        isotope.push_op(MATH_OP_SUP_START, 0, 0, "");
+        isotope.push_op(MATH_OP_SYMBOL, b'1' as u32, 16 << 8, "cmr10");
+        isotope.push_op(MATH_OP_SYMBOL, b'4' as u32, 16 << 8, "cmr10");
+        isotope.push_op(MATH_OP_SUP_END, 0, 0, "");
+        isotope.push_op(MATH_OP_SYMBOL, b'C' as u32, 16 << 8, "cmr10");
+        assert_eq!(try_extract_plain_empty_base_script(&isotope.finish(), &arena), None);
+
+        let mut subsup = MathTreeBuilder::new(16, false);
+        subsup.push_op(MATH_OP_SUB_START, 0, 0, "");
+        subsup.push_op(MATH_OP_SYMBOL, b'a' as u32, (16 << 8) | 1, "cmmi10");
+        subsup.push_op(MATH_OP_SUB_END, 0, 0, "");
+        subsup.push_op(MATH_OP_SUP_START, 0, 0, "");
+        subsup.push_op(MATH_OP_SYMBOL, b'b' as u32, (16 << 8) | 1, "cmmi10");
+        subsup.push_op(MATH_OP_SUP_END, 0, 0, "");
+        assert_eq!(try_extract_plain_empty_base_script(&subsup.finish(), &arena), None);
+
+        let mut frac_sup = MathTreeBuilder::new(17, false);
+        frac_sup.push_op(MATH_OP_SUP_START, 0, 0, "");
+        frac_sup.push_op(MATH_OP_FRAC_START, 65536, 0, "");
+        frac_sup.push_op(MATH_OP_SYMBOL, b'1' as u32, 16 << 8, "cmr10");
+        frac_sup.push_op(MATH_OP_FRAC_DEN, 0, 0, "");
+        frac_sup.push_op(MATH_OP_SYMBOL, b'2' as u32, 16 << 8, "cmr10");
+        frac_sup.push_op(MATH_OP_FRAC_END, 0, 0, "");
+        frac_sup.push_op(MATH_OP_SUP_END, 0, 0, "");
+        assert_eq!(try_extract_plain_empty_base_script(&frac_sup.finish(), &arena), None);
+
+        let mut bb_sup = MathTreeBuilder::new(18, false);
+        bb_sup.push_op(MATH_OP_SUP_START, 0, 0, "");
+        bb_sup.push_op(MATH_OP_SYMBOL, b'R' as u32, 16 << 8, "msbm10");
+        bb_sup.push_op(MATH_OP_SUP_END, 0, 0, "");
+        assert_eq!(try_extract_plain_empty_base_script(&bb_sup.finish(), &arena), None);
     }
 }

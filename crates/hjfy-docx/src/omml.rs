@@ -844,6 +844,36 @@ fn try_emit_nary(
     Some(1)
 }
 
+/// Zero-width space OMML run emitted when a script's `<m:e>` (or script argument)
+/// would otherwise be empty, preventing Word/WPS from drawing a dotted `⬚` placeholder box.
+const OMML_EMPTY_BASE_ZWS: &str = "<m:r><m:t>&#x200B;</m:t></m:r>";
+
+fn emit_non_empty_script_base(
+    out: &mut String,
+    base: &MathNode,
+    is_display: bool,
+    arena: Option<&DocumentArena>,
+) {
+    let before = out.len();
+    emit_node(out, base, is_display, arena);
+    if out.len() == before {
+        out.push_str(OMML_EMPTY_BASE_ZWS);
+    }
+}
+
+fn emit_non_empty_math_nodes(
+    out: &mut String,
+    nodes: &[MathNode],
+    is_display: bool,
+    arena: Option<&DocumentArena>,
+) {
+    let before = out.len();
+    emit_nodes(out, nodes, is_display, arena);
+    if out.len() == before {
+        out.push_str(OMML_EMPTY_BASE_ZWS);
+    }
+}
+
 fn emit_node(
     out: &mut String,
     node: &MathNode,
@@ -873,25 +903,25 @@ fn emit_node(
                 match (sub, sup) {
                     (Some(sb), Some(sp)) => {
                         out.push_str("<m:limUpp><m:e><m:limLow><m:e>");
-                        emit_node(out, base, is_display, arena);
+                        emit_non_empty_script_base(out, base, is_display, arena);
                         out.push_str("</m:e><m:lim>");
-                        emit_nodes(out, sb, false, arena);
+                        emit_non_empty_math_nodes(out, sb, false, arena);
                         out.push_str("</m:lim></m:limLow></m:e><m:lim>");
-                        emit_nodes(out, sp, false, arena);
+                        emit_non_empty_math_nodes(out, sp, false, arena);
                         out.push_str("</m:lim></m:limUpp>");
                     }
                     (Some(sb), None) => {
                         out.push_str("<m:limLow><m:e>");
-                        emit_node(out, base, is_display, arena);
+                        emit_non_empty_script_base(out, base, is_display, arena);
                         out.push_str("</m:e><m:lim>");
-                        emit_nodes(out, sb, false, arena);
+                        emit_non_empty_math_nodes(out, sb, false, arena);
                         out.push_str("</m:lim></m:limLow>");
                     }
                     (None, Some(sp)) => {
                         out.push_str("<m:limUpp><m:e>");
-                        emit_node(out, base, is_display, arena);
+                        emit_non_empty_script_base(out, base, is_display, arena);
                         out.push_str("</m:e><m:lim>");
-                        emit_nodes(out, sp, false, arena);
+                        emit_non_empty_math_nodes(out, sp, false, arena);
                         out.push_str("</m:lim></m:limUpp>");
                     }
                     (None, None) => emit_node(out, base, is_display, arena),
@@ -900,25 +930,25 @@ fn emit_node(
                 match (sub, sup) {
                     (Some(sb), Some(sp)) => {
                         out.push_str("<m:sSubSup><m:e>");
-                        emit_node(out, base, is_display, arena);
+                        emit_non_empty_script_base(out, base, is_display, arena);
                         out.push_str("</m:e><m:sub>");
-                        emit_nodes(out, sb, false, arena);
+                        emit_non_empty_math_nodes(out, sb, false, arena);
                         out.push_str("</m:sub><m:sup>");
-                        emit_nodes(out, sp, false, arena);
+                        emit_non_empty_math_nodes(out, sp, false, arena);
                         out.push_str("</m:sup></m:sSubSup>");
                     }
                     (Some(sb), None) => {
                         out.push_str("<m:sSub><m:e>");
-                        emit_node(out, base, is_display, arena);
+                        emit_non_empty_script_base(out, base, is_display, arena);
                         out.push_str("</m:e><m:sub>");
-                        emit_nodes(out, sb, false, arena);
+                        emit_non_empty_math_nodes(out, sb, false, arena);
                         out.push_str("</m:sub></m:sSub>");
                     }
                     (None, Some(sp)) => {
                         out.push_str("<m:sSup><m:e>");
-                        emit_node(out, base, is_display, arena);
+                        emit_non_empty_script_base(out, base, is_display, arena);
                         out.push_str("</m:e><m:sup>");
-                        emit_nodes(out, sp, false, arena);
+                        emit_non_empty_math_nodes(out, sp, false, arena);
                         out.push_str("</m:sup></m:sSup>");
                     }
                     (None, None) => emit_node(out, base, is_display, arena),
@@ -1535,5 +1565,63 @@ mod tests {
         let mut xml2 = String::new();
         emit_display_omml_paragraph(&mut xml2, &b2.finish(), false, None);
         assert_eq!(xml2.matches("<m:nary>").count(), 2, "{xml2}");
+    }
+
+    #[test]
+    fn fills_empty_script_base_with_zero_width_space() {
+        // {}^{14}\mathrm{C} -> empty-base <m:sSup> gets ZWS in <m:e>
+        let mut b = MathTreeBuilder::new(80, false);
+        b.push_op(MATH_OP_SUP_START, 0, 0, "");
+        b.push_op(MATH_OP_SYMBOL, b'1' as u32, 16 << 8, "cmr10");
+        b.push_op(MATH_OP_SYMBOL, b'4' as u32, 16 << 8, "cmr10");
+        b.push_op(MATH_OP_SUP_END, 0, 0, "");
+        b.push_op(MATH_OP_SYMBOL, b'C' as u32, 16 << 8, "cmr10");
+        let mut xml = String::new();
+        emit_inline_omml(&mut xml, &b.finish(), None);
+        assert!(
+            xml.contains("<m:sSup><m:e><m:r><m:t>&#x200B;</m:t></m:r></m:e><m:sup>"),
+            "{xml}"
+        );
+        assert!(!xml.contains("<m:e></m:e>"), "{xml}");
+
+        // {}_{6}^{14}\mathrm{C} -> empty-base <m:sSubSup> gets ZWS in <m:e>
+        let mut b2 = MathTreeBuilder::new(81, false);
+        b2.push_op(MATH_OP_SUB_START, 0, 0, "");
+        b2.push_op(MATH_OP_SYMBOL, b'6' as u32, 16 << 8, "cmr10");
+        b2.push_op(MATH_OP_SUB_END, 0, 0, "");
+        b2.push_op(MATH_OP_SUP_START, 0, 0, "");
+        b2.push_op(MATH_OP_SYMBOL, b'1' as u32, 16 << 8, "cmr10");
+        b2.push_op(MATH_OP_SYMBOL, b'4' as u32, 16 << 8, "cmr10");
+        b2.push_op(MATH_OP_SUP_END, 0, 0, "");
+        b2.push_op(MATH_OP_SYMBOL, b'C' as u32, 16 << 8, "cmr10");
+        let mut xml2 = String::new();
+        emit_inline_omml(&mut xml2, &b2.finish(), None);
+        assert!(
+            xml2.contains("<m:sSubSup><m:e><m:r><m:t>&#x200B;</m:t></m:r></m:e><m:sub>"),
+            "{xml2}"
+        );
+
+        // {}_{2}X -> empty-base <m:sSub> gets ZWS in <m:e>
+        let mut b3 = MathTreeBuilder::new(82, false);
+        b3.push_op(MATH_OP_SUB_START, 0, 0, "");
+        b3.push_op(MATH_OP_SYMBOL, b'2' as u32, 16 << 8, "cmr10");
+        b3.push_op(MATH_OP_SUB_END, 0, 0, "");
+        b3.push_op(MATH_OP_SYMBOL, b'X' as u32, (16 << 8) | 1, "cmmi10");
+        let mut xml3 = String::new();
+        emit_inline_omml(&mut xml3, &b3.finish(), None);
+        assert!(
+            xml3.contains("<m:sSub><m:e><m:r><m:t>&#x200B;</m:t></m:r></m:e><m:sub>"),
+            "{xml3}"
+        );
+
+        // Normal x^2 must NOT inject a zero-width space
+        let mut b4 = MathTreeBuilder::new(83, false);
+        b4.push_op(MATH_OP_SYMBOL, b'x' as u32, (16 << 8) | 1, "cmmi10");
+        b4.push_op(MATH_OP_SUP_START, 0, 0, "");
+        b4.push_op(MATH_OP_SYMBOL, b'2' as u32, 16 << 8, "cmr10");
+        b4.push_op(MATH_OP_SUP_END, 0, 0, "");
+        let mut xml4 = String::new();
+        emit_inline_omml(&mut xml4, &b4.finish(), None);
+        assert!(!xml4.contains("&#x200B;"), "{xml4}");
     }
 }

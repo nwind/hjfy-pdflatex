@@ -353,3 +353,90 @@ Back to Section~\ref{sec:intro}.
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_author_empty_base_scripts_degrade_to_vert_align_and_complex_omml_gets_zws() {
+    let dir = std::env::temp_dir().join("hjfy_e2e_docx_author_scripts");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+
+    let tex = r#"\documentclass{article}
+\usepackage{amsmath}
+\title{Visual Navigation}
+\author{Yifei Dong$^{1,*}$, Fengyi Wu$^{1,*}$, Yilong Dai$^{1}$, Alice\textsuperscript{2,$\dagger$}\\
+$^1$University of Washington, $^2$Microsoft Research\\
+$^*$Equal contribution, $^\dagger$Corresponding author}
+\date{}
+\begin{document}
+\maketitle
+Water is H$_2$O, carbon isotope is ${}^{14}\mathrm{C}$, and fractional superscript is $^{\frac{1}{2}}$.
+\end{document}
+"#;
+    fs::write(dir.join("authors.tex"), tex).expect("write authors.tex");
+
+    let out = Command::new(bin_path())
+        .current_dir(&dir)
+        .args([
+            "-halt-on-error",
+            "-interaction=nonstopmode",
+            "--hjfy-docx-only",
+            "authors.tex",
+        ])
+        .output()
+        .expect("run hjfy-pdflatex --hjfy-docx-only");
+    assert!(
+        out.status.success(),
+        "authors.tex failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let docx_path = dir.join("authors.docx");
+    assert!(docx_path.is_file(), "expected authors.docx");
+    let entries = read_zip_entries(&docx_path);
+    let doc_xml = String::from_utf8(entries["word/document.xml"].clone()).expect("utf8 doc xml");
+
+    // 1. Plain empty-base author/affiliation/note superscripts & chemical subscripts
+    //    degrade to native Word <w:vertAlign> text runs (no <m:sSup><m:e/></m:sSup>).
+    assert!(
+        doc_xml.contains("<w:vertAlign w:val=\"superscript\"/></w:rPr><w:t xml:space=\"preserve\">1,*</w:t>"),
+        "expected native superscript 1,*:\n{doc_xml}"
+    );
+    assert!(
+        doc_xml.contains("<w:vertAlign w:val=\"superscript\"/></w:rPr><w:t xml:space=\"preserve\">1</w:t>"),
+        "expected native superscript 1:\n{doc_xml}"
+    );
+    assert!(
+        doc_xml.contains("<w:vertAlign w:val=\"superscript\"/></w:rPr><w:t xml:space=\"preserve\">*</w:t>"),
+        "expected native superscript *:\n{doc_xml}"
+    );
+    assert!(
+        doc_xml.contains("<w:vertAlign w:val=\"superscript\"/></w:rPr><w:t xml:space=\"preserve\">†</w:t>"),
+        "expected native superscript †:\n{doc_xml}"
+    );
+    assert!(
+        doc_xml.contains("<w:vertAlign w:val=\"subscript\"/></w:rPr><w:t xml:space=\"preserve\">2</w:t>"),
+        "expected native subscript 2 for H2O:\n{doc_xml}"
+    );
+
+    // 2. Complex empty-base scripts (${}^{14}\mathrm{C} and $^{\frac{1}{2}}$) remain OMML
+    //    and populate <m:e> with a zero-width space so Word/WPS never draws a dotted box.
+    assert!(
+        !doc_xml.contains("<m:sSup><m:e></m:e>")
+            && !doc_xml.contains("<m:sSup><m:e/>")
+            && !doc_xml.contains("<m:sSub><m:e></m:e>")
+            && !doc_xml.contains("<m:sSub><m:e/>")
+            && !doc_xml.contains("<m:sSubSup><m:e></m:e>")
+            && !doc_xml.contains("<m:sSubSup><m:e/>"),
+        "found empty OMML script base that causes Word dotted placeholder box:\n{doc_xml}"
+    );
+    assert_eq!(
+        doc_xml
+            .matches("<m:sSup><m:e><m:r><m:t>&#x200B;</m:t></m:r></m:e><m:sup>")
+            .count(),
+        2,
+        "expected ZWS-protected OMML <m:sSup> for isotope and fractional superscript:\n{doc_xml}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
