@@ -30,6 +30,20 @@ if [[ ! -d "${ROOT_DIR}/tmp/texlive-20260301-source" ]]; then
   tar --exclude='*/utils/asymptote/LspCpp' -xf "${ROOT_DIR}/tmp/${TL_TARBALL}" -C "${ROOT_DIR}/tmp"
 fi
 
+IS_WINDOWS=0
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*) IS_WINDOWS=1 ;;
+esac
+
+if [[ "${IS_WINDOWS}" -eq 1 ]]; then
+  # Native Win32 kpathsea splits WEBINPUTS on ';' rather than ':'.
+  # Rewrite web2c's hardcoded '.:$(srcdir)...' rules before configure runs.
+  sed -i \
+    -e "s|WEBINPUTS=\\.:\$(srcdir)/pdftexdir|WEBINPUTS='.;\$(srcdir)/pdftexdir'|g" \
+    -e "s|WEBINPUTS=\\.:\$(srcdir)|WEBINPUTS='.;\$(srcdir)'|g" \
+    "${ROOT_DIR}/tmp/texlive-20260301-source/texk/web2c/Makefile.in"
+fi
+
 rm -rf "${ROOT_DIR}/tmp/tl-build"
 mkdir -p "${ROOT_DIR}/tmp/tl-build"
 cd "${ROOT_DIR}/tmp/tl-build"
@@ -49,7 +63,12 @@ cd "${ROOT_DIR}/tmp/tl-build"
   --prefix="${ROOT_DIR}/tmp/tl-install"
 
 JOBS="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
-make -j"${JOBS}"
+if [[ "${IS_WINDOWS}" -eq 1 ]]; then
+  # Pass V=1 so web2c bypasses silent-sh's `eval "$@"` (which would unquote ';').
+  make -j"${JOBS}" V=1
+else
+  make -j"${JOBS}"
+fi
 
 echo "[sync-pdftex-src] Done. Built baseline:"
 ./texk/web2c/pdftex --version | head -n 3
