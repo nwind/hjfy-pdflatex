@@ -6,7 +6,16 @@
 *.toc
 *.out
 *.pdf
+*.docx
 *.fls
+*.bbl
+*.blg
+*.bcf
+*.run.xml
+*.synctex.gz
+*.nav
+*.snm
+*.vrb
 .DS_Store
 /tmp/
 /out/

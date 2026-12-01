@@ -12,7 +12,11 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "GPL-2.0-or-later"
-repository = "https://github.com/nwind/hjfy-latex"
+repository = "https://github.com/nwind/hjfy-pdflatex"
+homepage = "https://hjfy.top"
+readme = "README.md"
+keywords = ["latex", "pdflatex", "pdftex", "cjk", "docx"]
+categories = ["command-line-utilities", "text-processing"]
 
 [workspace.dependencies]
 ttf-parser = "0.25"

@@ -18,6 +18,8 @@ fn main() {
     let ffi_include = workspace_root.join("crates/hjfy-cjk-ffi/include");
 
     println!("cargo:rerun-if-env-changed=HJFY_TL_BUILD_DIR");
+    println!("cargo:rerun-if-env-changed=HJFY_LINUX_CXX_LIB");
+    println!("cargo:rerun-if-env-changed=HJFY_WINDOWS_CXX_LIB");
 
     for file in [
         "csrc/pdftex0.c",
@@ -34,6 +36,8 @@ fn main() {
         "cargo:rerun-if-changed={}",
         ffi_include.join("hjfy_cjk.h").display()
     );
+
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
 
     let mut build = cc::Build::new();
     build
@@ -53,7 +57,13 @@ fn main() {
         .define("__SyncTeX__", None)
         .define("SYNCTEX_ENGINE_H", "\"synctex-pdftex.h\"")
         .define("HJFY_CJK", "1")
-        .warnings(false)
+        .warnings(false);
+
+    if target_os == "windows" {
+        build.define("WIN32", None);
+    }
+
+    build
         .file(csrc_dir.join("hjfy_pdftex_entry.c"))
         .file(csrc_dir.join("pdftexini.c"))
         .file(csrc_dir.join("pdftex0.c"))
@@ -105,7 +115,6 @@ fn main() {
     println!("cargo:rustc-link-lib=static=web2c");
 
     // xpdf is C++, so link the platform C++ standard library.
-    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os == "macos" {
         println!("cargo:rustc-link-lib=dylib=c++");
     } else if target_os == "linux" {
@@ -116,5 +125,20 @@ fn main() {
             println!("cargo:rustc-link-lib=dylib={cxx_lib}");
         }
         println!("cargo:rustc-link-lib=dylib=m");
+    } else if target_os == "windows" {
+        // MinGW-w64 builds (x86_64-pc-windows-gnu): link C++ runtime (or set
+        // HJFY_WINDOWS_CXX_LIB=none when passing static runtime flags via RUSTFLAGS)
+        // plus Win32 system libraries required by kpathsea/web2c.
+        let cxx_lib = env::var("HJFY_WINDOWS_CXX_LIB").unwrap_or_else(|_| "stdc++".to_owned());
+        if cxx_lib != "none" && !cxx_lib.is_empty() {
+            if let Some(static_name) = cxx_lib.strip_prefix("static:") {
+                println!("cargo:rustc-link-lib=static={static_name}");
+            } else {
+                println!("cargo:rustc-link-lib=dylib={cxx_lib}");
+            }
+        }
+        for sys_lib in ["ws2_32", "advapi32", "user32", "shell32", "ole32"] {
+            println!("cargo:rustc-link-lib=dylib={sys_lib}");
+        }
     }
 }

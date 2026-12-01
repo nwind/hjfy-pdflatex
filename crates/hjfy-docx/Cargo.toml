@@ -3,6 +3,8 @@ name = "hjfy-docx"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "Structured DOCX (OOXML + native OMML math + tables + pure-Rust hayro PDF figure rendering) backend for hjfy-pdflatex."
 
 [dependencies]

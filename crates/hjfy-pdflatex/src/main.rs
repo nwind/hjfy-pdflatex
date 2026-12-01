@@ -245,11 +245,16 @@ fn detect_texmfroot() -> Option<PathBuf> {
             return Some(PathBuf::from(s));
         }
     }
-    for candidate in [
-        "/usr/local/texlive/2026",
-        "/usr/local/texlive/2025",
-        "/usr/share/texlive",
-    ] {
+    let candidates: &[&str] = if cfg!(windows) {
+        &[r"C:\texlive\2026", r"C:\texlive\2025"]
+    } else {
+        &[
+            "/usr/local/texlive/2026",
+            "/usr/local/texlive/2025",
+            "/usr/share/texlive",
+        ]
+    };
+    for candidate in candidates {
         let p = PathBuf::from(candidate);
         if p.join("texmf-dist/web2c/texmf.cnf").is_file() {
             return Some(p);

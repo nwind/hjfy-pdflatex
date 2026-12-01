@@ -746,6 +746,12 @@ fn system_font_dirs() -> Vec<PathBuf> {
         dirs.push(Path::new(&home).join(".local/share/fonts"));
         dirs.push(Path::new(&home).join(".fonts"));
     }
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        dirs.push(Path::new(&local_app_data).join(r"Microsoft\Windows\Fonts"));
+    }
+    if let Ok(windir) = std::env::var("WINDIR") {
+        dirs.push(Path::new(&windir).join("Fonts"));
+    }
     dirs.push(PathBuf::from("/Library/Fonts"));
     dirs.push(PathBuf::from("/System/Library/Fonts"));
     dirs.push(PathBuf::from("/System/Library/Fonts/Supplemental"));

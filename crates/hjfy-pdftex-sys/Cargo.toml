@@ -3,6 +3,8 @@ name = "hjfy-pdftex-sys"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "FFI bindings and C build for patched pdfTeX 1.40.29 (TeX Live 2026)."
 
 [dependencies]

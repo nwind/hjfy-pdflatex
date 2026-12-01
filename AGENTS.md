@@ -14,10 +14,11 @@ Core design invariants:
 
 ## Workspace Layout
 
-- `crates/hjfy-cjk-core/` — Pure Rust CJK engine (`unicode.rs`, `kinsoku.rs`, `fonts.rs`, `pdf_embed.rs`).
+- `crates/hjfy-cjk-core/` — Pure Rust CJK engine (`unicode.rs`, `kinsoku.rs`, `fonts.rs`, `pdf_embed.rs`, `prose_dump.rs`, `prose_trace.rs`).
+- `crates/hjfy-docx/` — Structured LaTeX → Word (`.docx`) backend (OOXML, native OMML math, tables, footnotes, `hayro` PDF figure rasterization).
 - `crates/hjfy-cjk-ffi/` — C ABI bridge (`include/hjfy_cjk.h`, `src/lib.rs`).
 - `crates/hjfy-pdftex-sys/` — Patched `pdfTeX 1.40.29` C sources (`csrc/hjfy_pdftex_hooks.h`, `csrc/hjfy_pdftex_entry.c`, `csrc/pdftex0.c`, `csrc/pdftexini.c`, `csrc/pdftexd.h`, `csrc/pdftexcoerce.h`, `csrc/pdftex-pool.c`) and Cargo `cc` build script.
-- `crates/hjfy-pdflatex/` — CLI entry point (`src/main.rs`) and real LaTeX→PDF E2E tests (`tests/e2e_compile.rs`).
+- `crates/hjfy-pdflatex/` — CLI entry point (`src/main.rs`), DOCX multi-pass orchestrator (`src/multipass.rs`), and real LaTeX→PDF/DOCX E2E tests (`tests/e2e_compile.rs`, `tests/e2e_docx.rs`).
 - `scripts/sync-pdftex-src.sh` — Reproducible script to fetch TeX Live 2026 source and build baseline static libraries into `tmp/tl-build/`.
 
 ## C / TeX Pitfalls to Watch

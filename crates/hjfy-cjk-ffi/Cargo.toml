@@ -3,7 +3,9 @@ name = "hjfy-cjk-ffi"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "C ABI bridge exposing hjfy-cjk-core to patched pdfTeX."
+repository.workspace = true
+homepage.workspace = true
+description = "C ABI bridge exposing hjfy-cjk-core and hjfy-docx to patched pdfTeX."
 
 [lib]
 crate-type = ["rlib", "staticlib"]

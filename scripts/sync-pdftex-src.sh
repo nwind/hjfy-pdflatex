@@ -6,12 +6,21 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 TL_TARBALL="texlive-20260301-source.tar.xz"
-TL_URL="${TL_SOURCE_URL:-https://mirrors.tuna.tsinghua.edu.cn/CTAN/systems/texlive/Source/${TL_TARBALL}}"
+TL_DEFAULT_URL="https://mirrors.ctan.org/systems/texlive/Source/${TL_TARBALL}"
+TL_FALLBACK_URL="https://ftp.math.utah.edu/pub/tex/historic/systems/texlive/2026/${TL_TARBALL}"
 
 mkdir -p "${ROOT_DIR}/tmp"
 if [[ ! -f "${ROOT_DIR}/tmp/${TL_TARBALL}" ]]; then
-  echo "[sync-pdftex-src] Downloading ${TL_URL}..."
-  curl -fSL "${TL_URL}" -o "${ROOT_DIR}/tmp/${TL_TARBALL}"
+  if [[ -n "${TL_SOURCE_URL:-}" ]]; then
+    echo "[sync-pdftex-src] Downloading ${TL_SOURCE_URL}..."
+    curl -fSL --retry 3 --retry-delay 5 "${TL_SOURCE_URL}" -o "${ROOT_DIR}/tmp/${TL_TARBALL}"
+  else
+    echo "[sync-pdftex-src] Downloading ${TL_DEFAULT_URL}..."
+    if ! curl -fSL --retry 3 --retry-delay 5 "${TL_DEFAULT_URL}" -o "${ROOT_DIR}/tmp/${TL_TARBALL}"; then
+      echo "[sync-pdftex-src] Primary mirror failed, falling back to ${TL_FALLBACK_URL}..."
+      curl -fSL --retry 3 --retry-delay 5 "${TL_FALLBACK_URL}" -o "${ROOT_DIR}/tmp/${TL_TARBALL}"
+    fi
+  fi
 fi
 
 if [[ ! -d "${ROOT_DIR}/tmp/texlive-20260301-source" ]]; then

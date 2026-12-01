@@ -3,7 +3,12 @@ name = "hjfy-pdflatex"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Drop-in pdfLaTeX replacement with native CJK support (patched pdfTeX 1.40.29 + Rust CJK core)."
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Drop-in pdfLaTeX replacement with native CJK typesetting and structured Word (.docx) export (patched pdfTeX 1.40.29 + Rust core)."
 
 [[bin]]
 name = "hjfy-pdflatex"

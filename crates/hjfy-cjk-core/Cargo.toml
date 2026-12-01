@@ -3,6 +3,8 @@ name = "hjfy-cjk-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "Selective CJK UTF-8 classification, kinsoku line breaking, NFSS font mapping, OpenType metrics, and PDF CID Type0 subsetting for hjfy-pdflatex."
 
 [dependencies]

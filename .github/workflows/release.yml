@@ -1,0 +1,201 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional version label for manual artifact builds (e.g. v0.1.0-test)'
+        required: false
+        default: 'dev'
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.asset_label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - asset_label: linux-x86_64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            shell: bash
+            archive: tar.gz
+            bin_ext: ''
+          - asset_label: linux-aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            shell: bash
+            archive: tar.gz
+            bin_ext: ''
+          - asset_label: macos-aarch64
+            os: macos-14
+            target: aarch64-apple-darwin
+            shell: bash
+            archive: tar.gz
+            bin_ext: ''
+          - asset_label: macos-x86_64
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+            shell: bash
+            archive: tar.gz
+            bin_ext: ''
+          - asset_label: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-gnu
+            shell: msys2 {0}
+            archive: zip
+            bin_ext: '.exe'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        if: startsWith(matrix.os, 'ubuntu-')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential curl xz-utils perl flex bison
+
+      - name: Set up MSYS2 (MINGW64)
+        if: matrix.os == 'windows-latest'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          path-type: inherit
+          update: true
+          install: >-
+            mingw-w64-x86_64-toolchain
+            make
+            tar
+            xz
+            curl
+            perl
+            diffutils
+            patch
+            zip
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache TeX Live 2026 static libraries
+        id: tl-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            tmp/texlive-20260301-source
+            tmp/tl-build
+          key: tl2026-${{ matrix.os }}-${{ matrix.target }}-${{ hashFiles('scripts/sync-pdftex-src.sh') }}
+
+      - name: Build TeX Live 2026 baseline static libraries
+        if: steps.tl-cache.outputs.cache-hit != 'true'
+        shell: ${{ matrix.shell }}
+        run: ./scripts/sync-pdftex-src.sh
+
+      - name: Cache Cargo registry & build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-release-${{ matrix.os }}-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-release-${{ matrix.os }}-${{ matrix.target }}-
+
+      - name: Build release binary (Unix)
+        if: matrix.os != 'windows-latest'
+        shell: bash
+        run: |
+          export HJFY_TL_BUILD_DIR="$(pwd)/tmp/tl-build"
+          cargo build --release --target "${{ matrix.target }}" --bin hjfy-pdflatex
+          BIN="target/${{ matrix.target }}/release/hjfy-pdflatex"
+          strip "${BIN}" || true
+          "${BIN}" --version
+          ls -lh "${BIN}"
+
+      - name: Build release binary (Windows MinGW64)
+        if: matrix.os == 'windows-latest'
+        shell: msys2 {0}
+        run: |
+          export HJFY_TL_BUILD_DIR="$(pwd -W)/tmp/tl-build"
+          export HJFY_WINDOWS_CXX_LIB="none"
+          export RUSTFLAGS="-C link-arg=-static-libgcc -C link-arg=-static-libstdc++ -C link-arg=-Wl,-Bstatic -C link-arg=-lstdc++ -C link-arg=-lwinpthread -C link-arg=-Wl,-Bdynamic"
+          cargo build --release --target "${{ matrix.target }}" --bin hjfy-pdflatex
+          BIN="target/${{ matrix.target }}/release/hjfy-pdflatex.exe"
+          strip "${BIN}" || true
+          "${BIN}" --version
+          echo "--- Linked DLLs ---"
+          objdump -p "${BIN}" | grep "DLL Name:"
+          if objdump -p "${BIN}" | grep -iE "DLL Name:.*(libstdc\+\+|libgcc|libwinpthread)"; then
+            echo "ERROR: non-system MinGW runtime DLL detected!" >&2
+            exit 1
+          fi
+          ls -lh "${BIN}"
+
+      - name: Package release archive
+        shell: ${{ matrix.shell }}
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+          else
+            VERSION="${{ github.event.inputs.tag || 'dev' }}"
+          fi
+          NAME="hjfy-pdflatex-${VERSION}-${{ matrix.asset_label }}"
+          STAGE="dist/${NAME}"
+          rm -rf dist
+          mkdir -p "${STAGE}"
+          cp "target/${{ matrix.target }}/release/hjfy-pdflatex${{ matrix.bin_ext }}" "${STAGE}/"
+          cp LICENSE README.md README_zh.md "${STAGE}/"
+          mkdir -p artifacts
+          if [[ "${{ matrix.archive }}" == "zip" ]]; then
+            (cd dist && zip -r "../artifacts/${NAME}.zip" "${NAME}")
+          else
+            tar -czf "artifacts/${NAME}.tar.gz" -C dist "${NAME}"
+          fi
+          ls -lh artifacts/
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.asset_label }}
+          path: artifacts/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate SHA256 checksums
+        working-directory: release-assets
+        run: |
+          sha256sum hjfy-pdflatex-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true
