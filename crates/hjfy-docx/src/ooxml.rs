@@ -499,7 +499,19 @@ fn is_leading_front_matter_par(par: &CapturedParagraph, saw_title: bool) -> bool
     }
     let plain = par.plain_text();
     let t = plain.trim();
-    if t.is_empty() || t.chars().count() > 260 {
+    if t.is_empty() {
+        // `acmart` typesets `\email{...}` via `url.sty` in math mode (`InlineNode::Math`),
+        // so `plain_text()` is empty even though the paragraph is an author email line.
+        let has_math_or_link = !par.inlines.is_empty()
+            && par.inlines.iter().all(|n| {
+                matches!(
+                    n,
+                    InlineNode::Math { .. } | InlineNode::Hyperlink { .. } | InlineNode::Text { .. }
+                )
+            });
+        return has_math_or_link;
+    }
+    if t.chars().count() > 260 {
         return false;
     }
     let low = t.to_ascii_lowercase();
@@ -542,7 +554,24 @@ fn compute_full_width_flags(
             && blocks[i + 1..n.min(i + 6)].iter().any(|b| {
                 matches!(b, CommittedBlock::Paragraph(pid) if arena.paragraphs.get(pid).is_some_and(|p| p.role == BlockRole::Title))
             });
-        let is_hdr = if is_leading_logo_before_title {
+        let is_small_img_in_title = saw_title
+            && !block_has_full_width_image(blocks[i], arena)
+            && matches!(blocks[i], CommittedBlock::Paragraph(pid) if arena.paragraphs.get(pid).is_some_and(|p| {
+                !p.inlines.is_empty()
+                    && p.inlines.iter().all(|n| matches!(n, InlineNode::Image { .. }))
+            }))
+            && blocks.get(i + 1).is_some_and(|next| match next {
+                CommittedBlock::Paragraph(npid) => arena
+                    .paragraphs
+                    .get(npid)
+                    .is_some_and(|p| matches!(p.role, BlockRole::Title | BlockRole::Author)),
+                CommittedBlock::Table(ntid) => arena
+                    .tables
+                    .get(ntid)
+                    .is_some_and(|t| is_author_layout_table(t, true)),
+                _ => false,
+            });
+        let is_hdr = if is_leading_logo_before_title || is_small_img_in_title {
             true
         } else {
             match blocks[i] {
@@ -1480,11 +1509,13 @@ fn emit_table_or_math_align(
     }
 
     // If this `\halign` came from a display math alignment (`align`, `gather`, `eqnarray`),
-    // check whether every cell contains math handles and emit native OMML `<m:eqArr>`.
+    // collect math cells and any per-row equation number tag (`(2.1)`, `(19)`) from `\place@tag`.
     if tbl.is_math_align {
-        let mut math_rows: Vec<Vec<&CapturedMath>> = Vec::new();
+        let mut numbered_rows: Vec<(Vec<&CapturedMath>, Option<String>)> = Vec::new();
+        let mut any_eqno = false;
         for row in &tbl.rows {
             let mut row_maths = Vec::new();
+            let mut row_eqno: Option<String> = None;
             for cell in &row.cells {
                 for &(kind, hid) in &cell.block_handles {
                     if kind == ANCHOR_MATH
@@ -1495,23 +1526,43 @@ fn emit_table_or_math_align(
                     } else if kind == ANCHOR_PAR
                         && let Some(par) = arena.paragraphs.get(&hid)
                     {
+                        let mut cell_had_math = false;
                         for inl in &par.inlines {
                             if let InlineNode::Math { math_id, .. } = inl
                                 && let Some(m) = arena.maths.get(math_id)
                                 && !m.nodes.is_empty()
                             {
                                 row_maths.push(m);
+                                cell_had_math = true;
+                            }
+                        }
+                        if !cell_had_math {
+                            let pt = par.plain_text();
+                            let trimmed = pt.trim();
+                            if crate::omml::looks_like_eqno_tag(trimmed) {
+                                row_eqno = Some(trimmed.to_owned());
+                                any_eqno = true;
                             }
                         }
                     }
                 }
             }
             if !row_maths.is_empty() {
-                math_rows.push(row_maths);
+                numbered_rows.push((row_maths, row_eqno));
             }
         }
-        if !math_rows.is_empty() {
-            emit_eqarr_paragraph(out, &math_rows, Some(arena));
+        if !numbered_rows.is_empty() {
+            if any_eqno {
+                let refs: Vec<(Vec<&CapturedMath>, Option<&str>)> = numbered_rows
+                    .iter()
+                    .map(|(ms, eq)| (ms.clone(), eq.as_deref()))
+                    .collect();
+                crate::omml::emit_numbered_eqarr_table(out, &refs, in_narrow_col, Some(arena));
+            } else {
+                let math_rows: Vec<Vec<&CapturedMath>> =
+                    numbered_rows.into_iter().map(|(ms, _)| ms).collect();
+                emit_eqarr_paragraph(out, &math_rows, Some(arena));
+            }
             return;
         }
     }
@@ -2100,13 +2151,26 @@ fn build_footnotes_xml(
                             }
                         } else if clean_custom_prefix {
                             if let Some(sym) = extract_leading_footnote_mark_token(inl, arena) {
-                                // Drop bogus leading `0` superscript (from `\footnotetext` before `\maketitle`)
-                                // when another mark/text follows, or deduplicate doubled `* *` marks.
+                                // Drop bogus leading `0` superscript (or spurious auto-number `1` before `*`/`†`)
+                                // when another mark/text follows, and deduplicate doubled `* *` marks.
                                 let has_next = inl_idx + 1 < par.inlines.len();
-                                if sym == "0" && has_next {
+                                let is_digits = !sym.is_empty() && sym.bytes().all(|b| b.is_ascii_digit());
+                                let next_is_custom_sym = par.inlines[inl_idx + 1..].iter().find_map(|nxt| {
+                                    if matches!(nxt, InlineNode::Text { text, .. } if text.trim().is_empty()) {
+                                        return None;
+                                    }
+                                    if let Some(ns) = extract_leading_footnote_mark_token(nxt, arena) {
+                                        return Some(is_custom_footnote_symbol(&ns));
+                                    }
+                                    if let InlineNode::Text { text, .. } = nxt {
+                                        return Some(text.trim_start().starts_with(['*', '∗', '⋆', '†', '‡', '§', '¶']));
+                                    }
+                                    Some(false)
+                                }).unwrap_or(false);
+                                if (sym == "0" && has_next) || (is_digits && next_is_custom_sym) {
                                     continue;
                                 }
-                                let norm_sym = if sym == "∗" { "*".to_owned() } else { sym };
+                                let norm_sym = if sym == "∗" || sym == "⋆" { "*".to_owned() } else { sym };
                                 if let Some(ref prev) = seen_custom_sym
                                     && prev == &norm_sym
                                 {
@@ -2139,6 +2203,29 @@ fn build_footnotes_xml(
     out
 }
 
+fn is_custom_footnote_symbol(s: &str) -> bool {
+    matches!(s, "*" | "∗" | "⋆" | "†" | "‡" | "§" | "¶")
+}
+
+fn collect_math_plain_tokens(nodes: &[crate::math_noad::MathNode], out: &mut String, depth: u8) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    for n in nodes {
+        match n {
+            crate::math_noad::MathNode::Text(s)
+            | crate::math_noad::MathNode::Symbol { text: s, .. } => out.push_str(s),
+            crate::math_noad::MathNode::Group(ch) => {
+                if !collect_math_plain_tokens(ch, out, depth + 1) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn footnote_uses_custom_mark(fn_handle: HandleId, arena: &DocumentArena) -> bool {
     let Some(fn_body) = arena.footnotes.get(&fn_handle) else {
         return false;
@@ -2147,18 +2234,18 @@ fn footnote_uses_custom_mark(fn_handle: HandleId, arena: &DocumentArena) -> bool
         return true;
     }
     // Horizontal-mode `\blfootnote` / `\whitefootnote` / `\footnotetext[*]{...}`:
-    // detect when the footnote body itself begins with a symbol mark (`*`, `∗`, `†`, `‡`, `§`, `¶`),
-    // either as a superscript math/text token or a literal leading symbol before prose.
+    // detect when the footnote body itself begins with a symbol mark (`*`, `∗`, `⋆`, `†`, `‡`, `§`, `¶`),
+    // possibly preceded by an auto-numbered digit mark (`0`, `1`) from `\whitefootnote`/`\footnotetext`.
     for par_id in &fn_body.par_ids {
         let Some(par) = arena.paragraphs.get(par_id) else {
             continue;
         };
         for inl in &par.inlines {
             if let Some(sym) = extract_leading_footnote_mark_token(inl, arena) {
-                if matches!(sym.as_str(), "*" | "∗" | "†" | "‡" | "§" | "¶") {
+                if is_custom_footnote_symbol(&sym) {
                     return true;
                 }
-                if sym == "0" {
+                if !sym.is_empty() && sym.bytes().all(|b| b.is_ascii_digit()) {
                     continue;
                 }
                 return false;
@@ -2169,7 +2256,7 @@ fn footnote_uses_custom_mark(fn_handle: HandleId, arena: &DocumentArena) -> bool
                     if t.is_empty() {
                         continue;
                     }
-                    return t.starts_with(['*', '∗', '†', '‡', '§', '¶']);
+                    return t.starts_with(['*', '∗', '⋆', '†', '‡', '§', '¶']);
                 }
                 _ => return false,
             }
@@ -2183,8 +2270,9 @@ fn extract_leading_footnote_mark_token(inl: &InlineNode, arena: &DocumentArena) 
         InlineNode::Text { text, style } => {
             let t = text.trim();
             if style.superscript
+                && !t.is_empty()
                 && t.len() <= 3
-                && (t == "0" || matches!(t, "*" | "∗" | "†" | "‡" | "§" | "¶"))
+                && (t.bytes().all(|b| b.is_ascii_digit()) || is_custom_footnote_symbol(t))
             {
                 Some(t.to_owned())
             } else {
@@ -2193,33 +2281,39 @@ fn extract_leading_footnote_mark_token(inl: &InlineNode, arena: &DocumentArena) 
         }
         InlineNode::Math { math_id, .. } => {
             let m = arena.maths.get(math_id)?;
-            if m.nodes.len() == 1
-                && let crate::math_noad::MathNode::Scripts {
+            if m.nodes.len() == 1 {
+                if let crate::math_noad::MathNode::Scripts {
                     base,
                     sub: None,
                     sup: Some(sup),
                     ..
                 } = &m.nodes[0]
-            {
-                let base_empty = match base.as_ref() {
-                    crate::math_noad::MathNode::Text(s) => s.trim().is_empty(),
-                    crate::math_noad::MathNode::Group(v) => v.is_empty(),
-                    _ => false,
-                };
-                if !base_empty {
-                    return None;
-                }
-                let mut txt = String::new();
-                for n in sup {
-                    match n {
-                        crate::math_noad::MathNode::Text(s)
-                        | crate::math_noad::MathNode::Symbol { text: s, .. } => txt.push_str(s),
-                        _ => return None,
+                {
+                    let mut base_txt = String::new();
+                    if !collect_math_plain_tokens(std::slice::from_ref(base.as_ref()), &mut base_txt, 0)
+                        || !base_txt.trim().is_empty()
+                    {
+                        return None;
                     }
-                }
-                let t = txt.trim();
-                if t == "0" || matches!(t, "*" | "∗" | "†" | "‡" | "§" | "¶") {
-                    return Some(t.to_owned());
+                    let mut txt = String::new();
+                    if !collect_math_plain_tokens(sup, &mut txt, 0) {
+                        return None;
+                    }
+                    let t = txt.trim();
+                    if !t.is_empty()
+                        && t.len() <= 3
+                        && (t.bytes().all(|b| b.is_ascii_digit()) || is_custom_footnote_symbol(t))
+                    {
+                        return Some(t.to_owned());
+                    }
+                } else {
+                    let mut txt = String::new();
+                    if collect_math_plain_tokens(&m.nodes, &mut txt, 0) {
+                        let t = txt.trim();
+                        if is_custom_footnote_symbol(t) {
+                            return Some(t.to_owned());
+                        }
+                    }
                 }
             }
             None

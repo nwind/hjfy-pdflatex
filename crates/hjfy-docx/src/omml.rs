@@ -111,9 +111,14 @@ pub fn emit_display_omml_paragraph(
         push_xml_escaped(out, prose);
         out.push_str("</w:t></w:r></w:p>");
     } else {
+        let mut math_buf = String::new();
+        emit_nodes(&mut math_buf, effective_nodes, true, arena);
+        if math_buf.is_empty() {
+            return;
+        }
         out.push_str("<w:p><w:pPr><w:jc w:val=\"center\"/><w:spacing w:before=\"80\" w:after=\"80\"/></w:pPr>");
         out.push_str("<m:oMathPara><m:oMath>");
-        emit_nodes(out, effective_nodes, true, arena);
+        out.push_str(&math_buf);
         out.push_str("</m:oMath></m:oMathPara></w:p>");
     }
 }
@@ -167,7 +172,7 @@ fn extract_pure_long_prose_equation(
     None
 }
 
-fn looks_like_eqno_tag(s: &str) -> bool {
+pub(crate) fn looks_like_eqno_tag(s: &str) -> bool {
     let t = s.trim();
     if t.len() < 3 || t.len() > 24 {
         return false;
@@ -263,6 +268,85 @@ pub fn emit_eqarr_paragraph(
         out.push_str("</m:e>");
     }
     out.push_str("</m:eqArr></m:oMath></m:oMathPara></w:p>");
+}
+
+/// Emits a borderless 2-col (in narrow column) or 3-col (full width) Word table for
+/// numbered `amsmath` `align` / `gather` / `eqnarray` blocks so each numbered row keeps
+/// its exact flush-right equation number `(2.1)`, `(19)`, etc.
+pub fn emit_numbered_eqarr_table(
+    out: &mut String,
+    rows: &[(Vec<&CapturedMath>, Option<&str>)],
+    two_column: bool,
+    arena: Option<&DocumentArena>,
+) {
+    if rows.is_empty() {
+        return;
+    }
+    let max_eqno_chars = rows
+        .iter()
+        .filter_map(|(_, eq)| eq.map(|s| s.chars().count()))
+        .max()
+        .unwrap_or(3);
+    out.push_str("<w:tbl><w:tblPr><w:tblW w:w=\"5000\" w:type=\"pct\"/><w:tblCellMar><w:top w:w=\"0\" w:type=\"dxa\"/><w:left w:w=\"0\" w:type=\"dxa\"/><w:bottom w:w=\"0\" w:type=\"dxa\"/><w:right w:w=\"0\" w:type=\"dxa\"/></w:tblCellMar><w:tblBorders>");
+    out.push_str("<w:top w:val=\"none\"/><w:left w:val=\"none\"/><w:bottom w:val=\"none\"/>");
+    out.push_str("<w:right w:val=\"none\"/><w:insideH w:val=\"none\"/><w:insideV w:val=\"none\"/>");
+    out.push_str("</w:tblBorders></w:tblPr>");
+    let (eqno_pct, math_pct) = if two_column {
+        let ep = (max_eqno_chars * 140 + 280).clamp(850, 1250);
+        let mp = 5000 - ep;
+        let eqno_col = (4500 * ep) / 5000;
+        let math_col = 4500 - eqno_col;
+        out.push_str("<w:tblGrid><w:gridCol w:w=\"");
+        out.push_str(&math_col.to_string());
+        out.push_str("\"/><w:gridCol w:w=\"");
+        out.push_str(&eqno_col.to_string());
+        out.push_str("\"/></w:tblGrid>");
+        (ep, mp)
+    } else {
+        out.push_str("<w:tblGrid><w:gridCol w:w=\"1000\"/><w:gridCol w:w=\"7026\"/><w:gridCol w:w=\"1000\"/></w:tblGrid>");
+        (550, 3900)
+    };
+    for (row_maths, eqno_opt) in rows {
+        let mut math_buf = String::new();
+        for (idx, cell) in row_maths.iter().enumerate() {
+            if idx > 0 {
+                emit_math_run(&mut math_buf, " ", MathVariant::Plain);
+            }
+            emit_nodes(&mut math_buf, &cell.nodes, true, arena);
+        }
+        if math_buf.is_empty() && eqno_opt.is_none() {
+            continue;
+        }
+        out.push_str("<w:tr>");
+        if !two_column {
+            out.push_str("<w:tc><w:tcPr><w:tcW w:w=\"550\" w:type=\"pct\"/></w:tcPr><w:p/></w:tc>");
+        }
+        out.push_str("<w:tc><w:tcPr><w:tcW w:w=\"");
+        out.push_str(&math_pct.to_string());
+        out.push_str("\" w:type=\"pct\"/><w:vAlign w:val=\"center\"/></w:tcPr>");
+        if math_buf.is_empty() {
+            out.push_str("<w:p/>");
+        } else {
+            out.push_str("<w:p><w:pPr><w:jc w:val=\"center\"/><w:spacing w:before=\"50\" w:after=\"50\"/></w:pPr>");
+            out.push_str("<m:oMathPara><m:oMath>");
+            out.push_str(&math_buf);
+            out.push_str("</m:oMath></m:oMathPara></w:p>");
+        }
+        out.push_str("</w:tc>");
+        out.push_str("<w:tc><w:tcPr><w:tcW w:w=\"");
+        out.push_str(&eqno_pct.to_string());
+        out.push_str("\" w:type=\"pct\"/><w:noWrap/><w:vAlign w:val=\"center\"/></w:tcPr>");
+        if let Some(eqno) = eqno_opt {
+            out.push_str("<w:p><w:pPr><w:jc w:val=\"right\"/><w:spacing w:before=\"50\" w:after=\"50\"/></w:pPr>");
+            out.push_str("<w:r><w:t xml:space=\"preserve\">");
+            push_xml_escaped(out, eqno);
+            out.push_str("</w:t></w:r></w:p>");
+        } else {
+            out.push_str("<w:p/>");
+        }
+        out.push_str("</w:tc></w:tr>");
+    }
+    out.push_str("</w:tbl>");
 }
 
 fn emit_nodes(

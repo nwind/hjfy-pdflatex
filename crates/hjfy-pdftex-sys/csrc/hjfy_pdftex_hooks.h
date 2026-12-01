@@ -1978,6 +1978,31 @@ static inline void hjfy_docx_walk_hlist_nodes(
                     int abs_depth = depth < 0 ? -depth : depth;
                     int next_depth = (bw == 0 || depth < 0) ? -(abs_depth + 1) : (abs_depth + 1);
                     hjfy_docx_walk_hlist_nodes(par_id, inner, nfss_fam, nfss_ser, nfss_shp, in_inline_math, next_w, next_h, next_depth);
+                    /* Left-aligned fixed-width label boxes like LaTeX's `\numberline`
+                     * (`\hbox to \@tempdima{1.2\hfil}`) end with positive stretchable glue
+                     * without leading stretchable glue (unlike `listings`'s `\hbox{\hss c\hss}`).
+                     * Emit one word space after them so ToC entries read `1.2 Title` instead of `1.2Title`. */
+                    if (bw > 0 && depth >= 0 && !*in_inline_math) {
+                        int lead_stretch = 0;
+                        if (inner < himemmin && zmem[inner].hh.b0 == 10) {
+                            halfword lspec = zmem[inner + 1].hh.v.LH;
+                            if (lspec != -268435455L && zmem[lspec].hh.b0 > 0 && zmem[lspec + 2].cint > 0) {
+                                lead_stretch = 1;
+                            }
+                        }
+                        if (!lead_stretch) {
+                            halfword last_n = inner;
+                            while (zmem[last_n].hh.v.RH != -268435455L) {
+                                last_n = zmem[last_n].hh.v.RH;
+                            }
+                            if (last_n != inner && last_n < himemmin && zmem[last_n].hh.b0 == 10) {
+                                halfword rspec = zmem[last_n + 1].hh.v.LH;
+                                if (rspec != -268435455L && zmem[rspec].hh.b0 > 0 && zmem[rspec + 2].cint > 0) {
+                                    hjfy_docx_par_push_space(par_id);
+                                }
+                            }
+                        }
+                    }
                 }
             } else if (t == 1) { /* inline vlist_node (\oalign accents, OT1 \textunderscore, \multirow, \shortstack) */
                 halfword inner = zmem[p + 5].hh.v.RH;
