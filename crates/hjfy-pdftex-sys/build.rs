@@ -57,6 +57,7 @@ fn main() {
         .define("__SyncTeX__", None)
         .define("SYNCTEX_ENGINE_H", "\"synctex-pdftex.h\"")
         .define("HJFY_CJK", "1")
+        .flag_if_supported("-std=gnu17")
         .warnings(false);
 
     if target_os == "windows" {

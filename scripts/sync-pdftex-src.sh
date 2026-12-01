@@ -48,6 +48,10 @@ rm -rf "${ROOT_DIR}/tmp/tl-build"
 mkdir -p "${ROOT_DIR}/tmp/tl-build"
 cd "${ROOT_DIR}/tmp/tl-build"
 
+# GCC 15+ defaults to C23 where bool/true/false are keywords, breaking
+# TeX Live's bundled MinGW pdftexdir/regex/regex_internal.h.
+export CFLAGS="${CFLAGS:--g -O2} -std=gnu17"
+
 ../texlive-20260301-source/configure \
   --disable-all-pkgs \
   --enable-web2c \
