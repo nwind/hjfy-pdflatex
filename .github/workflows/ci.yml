@@ -24,15 +24,12 @@ jobs:
           - name: Linux x86_64
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-            shell: bash
           - name: macOS arm64
             os: macos-14
             target: aarch64-apple-darwin
-            shell: bash
           - name: Windows x86_64 (MinGW64)
             os: windows-latest
             target: x86_64-pc-windows-gnu
-            shell: msys2 {0}
 
     steps:
       - name: Checkout
@@ -77,9 +74,14 @@ jobs:
             tmp/tl-build
           key: tl2026-${{ matrix.os }}-${{ matrix.target }}-${{ hashFiles('scripts/sync-pdftex-src.sh') }}
 
-      - name: Build TeX Live 2026 baseline static libraries
-        if: steps.tl-cache.outputs.cache-hit != 'true'
-        shell: ${{ matrix.shell }}
+      - name: Build TeX Live 2026 baseline static libraries (Unix)
+        if: matrix.os != 'windows-latest' && steps.tl-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: ./scripts/sync-pdftex-src.sh
+
+      - name: Build TeX Live 2026 baseline static libraries (Windows MinGW64)
+        if: matrix.os == 'windows-latest' && steps.tl-cache.outputs.cache-hit != 'true'
+        shell: msys2 {0}
         run: ./scripts/sync-pdftex-src.sh
 
       - name: Cache Cargo registry & build artifacts

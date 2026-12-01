@@ -28,33 +28,18 @@ jobs:
           - asset_label: linux-x86_64
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-            shell: bash
-            archive: tar.gz
-            bin_ext: ''
           - asset_label: linux-aarch64
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            shell: bash
-            archive: tar.gz
-            bin_ext: ''
           - asset_label: macos-aarch64
             os: macos-14
             target: aarch64-apple-darwin
-            shell: bash
-            archive: tar.gz
-            bin_ext: ''
           - asset_label: macos-x86_64
             os: macos-15-intel
             target: x86_64-apple-darwin
-            shell: bash
-            archive: tar.gz
-            bin_ext: ''
           - asset_label: windows-x86_64
             os: windows-latest
             target: x86_64-pc-windows-gnu
-            shell: msys2 {0}
-            archive: zip
-            bin_ext: '.exe'
 
     steps:
       - name: Checkout
@@ -99,9 +84,14 @@ jobs:
             tmp/tl-build
           key: tl2026-${{ matrix.os }}-${{ matrix.target }}-${{ hashFiles('scripts/sync-pdftex-src.sh') }}
 
-      - name: Build TeX Live 2026 baseline static libraries
-        if: steps.tl-cache.outputs.cache-hit != 'true'
-        shell: ${{ matrix.shell }}
+      - name: Build TeX Live 2026 baseline static libraries (Unix)
+        if: matrix.os != 'windows-latest' && steps.tl-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: ./scripts/sync-pdftex-src.sh
+
+      - name: Build TeX Live 2026 baseline static libraries (Windows MinGW64)
+        if: matrix.os == 'windows-latest' && steps.tl-cache.outputs.cache-hit != 'true'
+        shell: msys2 {0}
         run: ./scripts/sync-pdftex-src.sh
 
       - name: Cache Cargo registry & build artifacts
@@ -146,8 +136,9 @@ jobs:
           fi
           ls -lh "${BIN}"
 
-      - name: Package release archive
-        shell: ${{ matrix.shell }}
+      - name: Package release archive (Unix)
+        if: matrix.os != 'windows-latest'
+        shell: bash
         run: |
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             VERSION="${GITHUB_REF_NAME}"
@@ -158,14 +149,29 @@ jobs:
           STAGE="dist/${NAME}"
           rm -rf dist
           mkdir -p "${STAGE}"
-          cp "target/${{ matrix.target }}/release/hjfy-pdflatex${{ matrix.bin_ext }}" "${STAGE}/"
+          cp "target/${{ matrix.target }}/release/hjfy-pdflatex" "${STAGE}/"
           cp LICENSE README.md README_zh.md "${STAGE}/"
           mkdir -p artifacts
-          if [[ "${{ matrix.archive }}" == "zip" ]]; then
-            (cd dist && zip -r "../artifacts/${NAME}.zip" "${NAME}")
+          tar -czf "artifacts/${NAME}.tar.gz" -C dist "${NAME}"
+          ls -lh artifacts/
+
+      - name: Package release archive (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: msys2 {0}
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VERSION="${GITHUB_REF_NAME}"
           else
-            tar -czf "artifacts/${NAME}.tar.gz" -C dist "${NAME}"
+            VERSION="${{ github.event.inputs.tag || 'dev' }}"
           fi
+          NAME="hjfy-pdflatex-${VERSION}-${{ matrix.asset_label }}"
+          STAGE="dist/${NAME}"
+          rm -rf dist
+          mkdir -p "${STAGE}"
+          cp "target/${{ matrix.target }}/release/hjfy-pdflatex.exe" "${STAGE}/"
+          cp LICENSE README.md README_zh.md "${STAGE}/"
+          mkdir -p artifacts
+          (cd dist && zip -r "../artifacts/${NAME}.zip" "${NAME}")
           ls -lh artifacts/
 
       - name: Upload build artifact
