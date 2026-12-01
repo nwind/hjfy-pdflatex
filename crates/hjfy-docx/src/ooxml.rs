@@ -636,12 +636,36 @@ fn compute_full_width_flags(
             }
         } else if block_is_wide_table(blocks[k], arena) {
             full[k] = true;
-            // Table captions typically precede the table in ACM/IEEE/ACL
-            if k > i
-                && let CommittedBlock::Paragraph(cpid) = blocks[k - 1]
-                && arena.paragraphs.get(cpid).is_some_and(|p| p.role == BlockRole::Caption)
-            {
-                full[k - 1] = true;
+            // Table captions typically precede the table in ACM/IEEE/ACL; IEEEtran/ieeeconf
+            // splits `TABLE V` and its title text across two consecutive caption paragraphs,
+            // so promote up to 2 immediately preceding Caption / `TABLE ...` label blocks.
+            let mut back = 1usize;
+            while back <= 2 && k >= i + back {
+                let prev_idx = k - back;
+                let is_tbl_cap = if let CommittedBlock::Paragraph(cpid) = blocks[prev_idx]
+                    && let Some(p) = arena.paragraphs.get(cpid)
+                {
+                    if p.role == BlockRole::Caption {
+                        true
+                    } else if back == 2 {
+                        let pt = p.plain_text();
+                        let t = pt.trim();
+                        t.len() <= 32
+                            && (t.starts_with("TABLE ")
+                                || t.starts_with("Table ")
+                                || t.starts_with("表"))
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if is_tbl_cap {
+                    full[prev_idx] = true;
+                    back += 1;
+                } else {
+                    break;
+                }
             }
             if k + 1 < n
                 && let CommittedBlock::Paragraph(cpid) = blocks[k + 1]

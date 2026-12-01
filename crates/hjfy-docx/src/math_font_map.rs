@@ -693,6 +693,13 @@ pub fn decode_delimiter(tex_font_name: &str, code: u8, fam: u8) -> Option<String
 /// combining/spacing accent string suitable for `<m:accPr><m:chr m:val="..."/>`.
 pub fn decode_math_accent(tex_font_name: &str, code: u8, fam: u8) -> String {
     let lower = tex_font_name.to_ascii_lowercase();
+    if lower.contains("ex") || fam == 3 {
+        match code {
+            0x62..=0x64 => return "\u{0302}".to_owned(), // \widehat
+            0x65..=0x67 => return "\u{0303}".to_owned(), // \widetilde
+            _ => {}
+        }
+    }
     if lower.contains("mi") || fam == 1 {
         if code == 0x7E {
             return "\u{20D7}".to_owned(); // \vec -> combining right arrow above

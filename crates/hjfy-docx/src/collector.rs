@@ -221,21 +221,29 @@ impl DocxCollector {
                 style: RunStyle::default(),
             });
         }
+        let is_code = par.role == BlockRole::CodeBlock;
         let target = if let Some((_, ref mut children)) = par.active_link {
             children
         } else {
             &mut par.inlines
         };
-        let needs_space = match target.last() {
-            None => false,
-            Some(InlineNode::Text { text, .. }) => !text.ends_with(' '),
-            Some(InlineNode::LineBreak) => false,
-            Some(_) => true,
+        let needs_space = if is_code {
+            true
+        } else {
+            match target.last() {
+                None => false,
+                Some(InlineNode::Text { text, .. }) => !text.ends_with(' '),
+                Some(InlineNode::LineBreak) => false,
+                Some(_) => true,
+            }
         };
         if needs_space {
             let style = match target.last() {
                 Some(InlineNode::Text { style, .. }) => style.clone(),
-                _ => RunStyle::default(),
+                _ => RunStyle {
+                    monospace: is_code,
+                    ..Default::default()
+                },
             };
             par.push_inline(InlineNode::Text {
                 text: " ".to_owned(),
@@ -843,8 +851,10 @@ fn is_display_math_env(env: &str) -> bool {
 }
 
 fn refine_paragraph_post_capture(par: &mut CapturedParagraph, first_is_math_bullet: bool) {
-    // Trim leading/trailing whitespace in text runs
-    if let Some(InlineNode::Text { text, .. }) = par.inlines.first_mut() {
+    // Trim leading/trailing whitespace in text runs (preserve leading indentation in CodeBlock)
+    if par.role != BlockRole::CodeBlock
+        && let Some(InlineNode::Text { text, .. }) = par.inlines.first_mut()
+    {
         let trimmed = text.trim_start().to_owned();
         *text = trimmed;
     }
