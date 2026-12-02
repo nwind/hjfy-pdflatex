@@ -20,6 +20,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=HJFY_TL_BUILD_DIR");
     println!("cargo:rerun-if-env-changed=HJFY_LINUX_CXX_LIB");
     println!("cargo:rerun-if-env-changed=HJFY_WINDOWS_CXX_LIB");
+    println!("cargo:rerun-if-env-changed=HJFY_WINDOWS_STATIC_RUNTIME");
 
     for file in [
         "csrc/pdftex0.c",
@@ -127,19 +128,52 @@ fn main() {
         }
         println!("cargo:rustc-link-lib=dylib=m");
     } else if target_os == "windows" {
-        // MinGW-w64 builds (x86_64-pc-windows-gnu): link C++ runtime (or set
-        // HJFY_WINDOWS_CXX_LIB=none when passing static runtime flags via RUSTFLAGS)
-        // plus Win32 system libraries required by kpathsea/web2c.
+        // MinGW-w64 builds (x86_64-pc-windows-gnu): emit C++ runtime and optional
+        // static support libs (winpthread, ssp) here so they appear BEFORE rustc's
+        // built-in mingw32/kernel32 libraries on the GNU ld command line.
+        let static_runtime = env::var("HJFY_WINDOWS_STATIC_RUNTIME").is_ok_and(|v| v == "1");
+        if static_runtime {
+            add_mingw_lib_search_dirs(&["libstdc++.a", "libwinpthread.a", "libssp.a"]);
+        }
         let cxx_lib = env::var("HJFY_WINDOWS_CXX_LIB").unwrap_or_else(|_| "stdc++".to_owned());
         if cxx_lib != "none" && !cxx_lib.is_empty() {
             if let Some(static_name) = cxx_lib.strip_prefix("static:") {
-                println!("cargo:rustc-link-lib=static={static_name}");
+                println!("cargo:rustc-link-lib=static:-bundle={static_name}");
             } else {
                 println!("cargo:rustc-link-lib=dylib={cxx_lib}");
             }
         }
+        if static_runtime {
+            println!("cargo:rustc-link-lib=static:-bundle=winpthread");
+            println!("cargo:rustc-link-lib=static:-bundle=ssp");
+        }
         for sys_lib in ["ws2_32", "advapi32", "user32", "shell32", "ole32"] {
             println!("cargo:rustc-link-lib=dylib={sys_lib}");
+        }
+    }
+}
+
+fn add_mingw_lib_search_dirs(libs: &[&str]) {
+    let cc = env::var("CC").unwrap_or_else(|_| "gcc".to_owned());
+    let mut seen = Vec::new();
+    for lib in libs {
+        let Ok(out) = std::process::Command::new(&cc)
+            .arg(format!("-print-file-name={lib}"))
+            .output()
+        else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let raw = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        let path = PathBuf::from(&raw);
+        if path.is_file()
+            && let Some(parent) = path.parent()
+            && !seen.iter().any(|p| p == parent)
+        {
+            println!("cargo:rustc-link-search=native={}", parent.display());
+            seen.push(parent.to_path_buf());
         }
     }
 }

@@ -122,15 +122,16 @@ jobs:
         shell: msys2 {0}
         run: |
           export HJFY_TL_BUILD_DIR="$(pwd -W)/tmp/tl-build"
-          export HJFY_WINDOWS_CXX_LIB="none"
-          export RUSTFLAGS="-C link-arg=-static-libgcc -C link-arg=-static-libstdc++ -C link-arg=-Wl,-Bstatic -C link-arg=-lstdc++ -C link-arg=-lwinpthread -C link-arg=-Wl,-Bdynamic"
+          export HJFY_WINDOWS_CXX_LIB="static:stdc++"
+          export HJFY_WINDOWS_STATIC_RUNTIME="1"
+          export RUSTFLAGS="-C link-arg=-static-libgcc -C link-arg=-static-libstdc++"
           cargo build --release --target "${{ matrix.target }}" --bin hjfy-pdflatex
           BIN="target/${{ matrix.target }}/release/hjfy-pdflatex.exe"
           strip "${BIN}" || true
           "${BIN}" --version
           echo "--- Linked DLLs ---"
           objdump -p "${BIN}" | grep "DLL Name:"
-          if objdump -p "${BIN}" | grep -iE "DLL Name:.*(libstdc\+\+|libgcc|libwinpthread)"; then
+          if objdump -p "${BIN}" | grep -iE "DLL Name:.*(libstdc\+\+|libgcc|libwinpthread|libssp)"; then
             echo "ERROR: non-system MinGW runtime DLL detected!" >&2
             exit 1
           fi
