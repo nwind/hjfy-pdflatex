@@ -223,6 +223,37 @@ fn take_opt(args: &[String], idx: &mut usize, name: &str) -> Option<String> {
     None
 }
 
+fn set_process_env(key: &str, val: &str) {
+    // SAFETY: called single-threaded before launching pdfTeX.
+    unsafe {
+        env::set_var(key, val);
+    }
+
+    // On Windows, Rust's `std::env::set_var` calls Win32 `SetEnvironmentVariableW`,
+    // which does NOT update the C runtime (`msvcrt.dll`) `environ` block read by
+    // `libkpathsea.a`'s `getenv()`. Sync via `_putenv` so pdfTeX/kpathsea sees it.
+    #[cfg(windows)]
+    {
+        unsafe extern "C" {
+            fn _putenv(envstring: *const c_char) -> c_int;
+        }
+        if let Ok(entry) = CString::new(format!("{key}={val}")) {
+            unsafe {
+                _putenv(entry.as_ptr());
+            }
+        }
+    }
+}
+
+fn format_kpathsea_path(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if cfg!(windows) {
+        s.replace('\\', "/")
+    } else {
+        s.into_owned()
+    }
+}
+
 fn ensure_texmfcnf() {
     if env::var_os("TEXMFCNF").is_some() {
         return;
@@ -230,15 +261,22 @@ fn ensure_texmfcnf() {
 
     let root = detect_texmfroot();
     if let Some(root) = root {
-        let web2c = root.join("texmf-dist/web2c");
+        let web2c = root.join("texmf-dist").join("web2c");
         if web2c.is_dir() {
             let sep = if cfg!(windows) { ";" } else { ":" };
-            let val = format!("{}{}{}", root.display(), sep, web2c.display());
-            // SAFETY: single-threaded before launching pdfTeX.
-            unsafe {
-                env::set_var("TEXMFCNF", &val);
-                if env::var_os("TEXMFROOT").is_none() {
-                    env::set_var("TEXMFROOT", &root);
+            let root_str = format_kpathsea_path(&root);
+            let web2c_str = format_kpathsea_path(&web2c);
+            let val = format!("{root_str}{sep}{web2c_str}");
+            set_process_env("TEXMFCNF", &val);
+            if env::var_os("TEXMFROOT").is_none() {
+                set_process_env("TEXMFROOT", &root_str);
+            }
+            if env::var_os("TEXMFLOCAL").is_none()
+                && let Some(parent) = root.parent()
+            {
+                let local = parent.join("texmf-local");
+                if local.is_dir() {
+                    set_process_env("TEXMFLOCAL", &format_kpathsea_path(&local));
                 }
             }
         }
@@ -256,8 +294,27 @@ fn detect_texmfroot() -> Option<PathBuf> {
             return Some(PathBuf::from(s));
         }
     }
+
+    // Fallback: locate `pdflatex` on PATH and walk up `.../bin/<arch>` -> `<TEXMFROOT>`.
+    if let Some(path_var) = env::var_os("PATH") {
+        let bin_name = if cfg!(windows) {
+            "pdflatex.exe"
+        } else {
+            "pdflatex"
+        };
+        for dir in env::split_paths(&path_var) {
+            if dir.join(bin_name).is_file() {
+                for ancestor in dir.ancestors().skip(1).take(3) {
+                    if ancestor.join("texmf-dist").join("web2c").join("texmf.cnf").is_file() {
+                        return Some(ancestor.to_path_buf());
+                    }
+                }
+            }
+        }
+    }
+
     let candidates: &[&str] = if cfg!(windows) {
-        &[r"C:\texlive\2026", r"C:\texlive\2025"]
+        &[r"C:\texlive\2026", r"C:\texlive\2025", r"C:\texlive\2024"]
     } else {
         &[
             "/usr/local/texlive/2026",
@@ -267,9 +324,32 @@ fn detect_texmfroot() -> Option<PathBuf> {
     };
     for candidate in candidates {
         let p = PathBuf::from(candidate);
-        if p.join("texmf-dist/web2c/texmf.cnf").is_file() {
+        if p.join("texmf-dist").join("web2c").join("texmf.cnf").is_file() {
             return Some(p);
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_process_env_is_visible_to_c_getenv() {
+        unsafe extern "C" {
+            fn getenv(name: *const c_char) -> *const c_char;
+        }
+        let key = "HJFY_TEST_C_ENV_SYNC";
+        let expected = "C:/texlive/2026;C:/texlive/2026/texmf-dist/web2c";
+        set_process_env(key, expected);
+
+        let c_key = CString::new(key).unwrap();
+        let ptr = unsafe { getenv(c_key.as_ptr()) };
+        assert!(!ptr.is_null(), "C getenv() did not see {key}");
+        let got = unsafe { std::ffi::CStr::from_ptr(ptr) }
+            .to_str()
+            .expect("valid UTF-8");
+        assert_eq!(got, expected);
+    }
 }

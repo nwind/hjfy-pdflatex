@@ -110,7 +110,7 @@ jobs:
         shell: bash
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace --lib
+          cargo test --workspace --lib --bins
           cargo build --bin hjfy-pdflatex
           ./target/debug/hjfy-pdflatex --version
 
@@ -123,7 +123,7 @@ jobs:
           export HJFY_WINDOWS_STATIC_RUNTIME="1"
           export RUSTFLAGS="-C link-arg=-static-libgcc -C link-arg=-static-libstdc++"
           cargo clippy --workspace --all-targets --target "${{ matrix.target }}" -- -D warnings
-          cargo test --workspace --lib --target "${{ matrix.target }}"
+          cargo test --workspace --lib --bins --target "${{ matrix.target }}"
           cargo build --bin hjfy-pdflatex --target "${{ matrix.target }}"
           BIN="target/${{ matrix.target }}/debug/hjfy-pdflatex.exe"
           "${BIN}" --version
