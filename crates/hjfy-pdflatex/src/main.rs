@@ -22,8 +22,9 @@ fn main() -> ExitCode {
     let mut docx_no_raster = false;
     let mut docx_single_col = false;
     let mut no_multipass = false;
-    let mut passthrough: Vec<String> = Vec::with_capacity(raw_args.len() + 2);
+    let mut passthrough: Vec<String> = Vec::with_capacity(raw_args.len() + 3);
     let mut has_progname = false;
+    let mut has_fmt = false;
 
     // Set argv[0] to "pdflatex" on Unix so Kpathsea selects pdflatex.fmt & paths.
     // On Windows, Win32 kpathsea calls SearchPath() on argv[0] and aborts if it
@@ -80,19 +81,34 @@ fn main() -> ExitCode {
             if arg.starts_with("-progname") || arg.starts_with("--progname") {
                 has_progname = true;
             }
+            if arg.starts_with("-fmt")
+                || arg.starts_with("--fmt")
+                || arg.starts_with("-efmt")
+                || arg.starts_with("--efmt")
+                || arg == "-ini"
+                || arg == "--ini"
+            {
+                has_fmt = true;
+            }
             passthrough.push(arg.clone());
         }
         i += 1;
     }
 
-    if !has_progname {
-        // Insert -progname=pdflatex right after argv[0] unless --version/--help only.
-        let is_info_flag = passthrough.len() == 2
-            && matches!(
-                passthrough[1].as_str(),
-                "-version" | "--version" | "-help" | "--help"
-            );
-        if !is_info_flag {
+    // Insert -progname=pdflatex and -fmt=pdflatex right after argv[0] unless --version/--help only.
+    // On Windows argv[0] must be the real executable path (`hjfy-pdflatex.exe`) for Win32
+    // kpathsea SearchPath(), so `-fmt=pdflatex` is required to preload `pdflatex.fmt`
+    // instead of `hjfy-pdflatex.fmt`.
+    let is_info_flag = passthrough.len() == 2
+        && matches!(
+            passthrough[1].as_str(),
+            "-version" | "--version" | "-help" | "--help"
+        );
+    if !is_info_flag {
+        if !has_fmt {
+            passthrough.insert(1, "-fmt=pdflatex".to_owned());
+        }
+        if !has_progname {
             passthrough.insert(1, "-progname=pdflatex".to_owned());
         }
     }
