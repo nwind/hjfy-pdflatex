@@ -25,8 +25,19 @@ fn main() -> ExitCode {
     let mut passthrough: Vec<String> = Vec::with_capacity(raw_args.len() + 2);
     let mut has_progname = false;
 
-    // Set argv[0] to "pdflatex" so Kpathsea selects pdflatex.fmt & pdflatex paths.
-    passthrough.push("pdflatex".to_owned());
+    // Set argv[0] to "pdflatex" on Unix so Kpathsea selects pdflatex.fmt & paths.
+    // On Windows, Win32 kpathsea calls SearchPath() on argv[0] and aborts if it
+    // does not resolve to an existing executable, so pass the real binary path
+    // (compilations still receive `-progname=pdflatex` below).
+    let argv0 = if cfg!(windows) {
+        env::current_exe()
+            .ok()
+            .and_then(|p| p.into_os_string().into_string().ok())
+            .unwrap_or_else(|| raw_args[0].clone())
+    } else {
+        "pdflatex".to_owned()
+    };
+    passthrough.push(argv0);
 
     let mut i = 1;
     while i < raw_args.len() {
