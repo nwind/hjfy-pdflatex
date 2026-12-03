@@ -9601,7 +9601,7 @@ getnext ( void )
     lab25: if ( curinput .locfield <= curinput .limitfield ) 
     {
       k = curinput .locfield ;
-      if ( buffer [k ] >= 0xE1 )
+      if ( !iniversion && buffer [k ] >= 0xE1 )
       {
         uint32_t hjfy_cp = 0 ;
         size_t hjfy_consumed = 0 ;

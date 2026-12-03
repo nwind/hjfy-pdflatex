@@ -30,6 +30,7 @@ fn main() {
         "csrc/pdftexcoerce.h",
         "csrc/hjfy_pdftex_hooks.h",
         "csrc/hjfy_pdftex_entry.c",
+        "csrc/hjfy_fmt_probe.c",
     ] {
         println!("cargo:rerun-if-changed={file}");
     }
@@ -67,6 +68,7 @@ fn main() {
 
     build
         .file(csrc_dir.join("hjfy_pdftex_entry.c"))
+        .file(csrc_dir.join("hjfy_fmt_probe.c"))
         .file(csrc_dir.join("pdftexini.c"))
         .file(csrc_dir.join("pdftex0.c"))
         .file(csrc_dir.join("pdftex-pool.c"))

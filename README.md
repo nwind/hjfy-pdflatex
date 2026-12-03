@@ -49,9 +49,11 @@ Over 95% of academic LaTeX papers (such as arXiv preprints, IEEEtran, ACM, NeurI
 
 ## Prerequisites
 
-`hjfy-pdflatex` is a single executable that reuses your system's existing TeX Live installation (`texmf-dist`, packages, and `pdflatex.fmt`).
+`hjfy-pdflatex` is a single executable that reuses your system's existing TeX Live installation (`texmf-dist` packages and `pdflatex.fmt`).
 
-- **TeX Live 2026** (or a compatible TeX Live installation with `pdflatex` / `kpsewhich` on your `PATH`).
+- **TeX Live** (`pdflatex` / `kpsewhich` on your `PATH`):
+  - On **TeX Live 2026**, `hjfy-pdflatex` directly reuses the system's `pdflatex.fmt`.
+  - On **older TeX Live installations** (such as Debian/Ubuntu `apt` packages or TeX Live 2021–2025), `hjfy-pdflatex` automatically detects format version mismatches and builds a private cached `pdflatex.fmt` on first run (without touching your system `pdflatex`).
 - **CJK fonts** (optional — automatically discovered from TeX Live Fandol, Noto CJK, or OS built-in fonts on macOS, Windows, and Linux).
 
 ---
@@ -190,8 +192,9 @@ hjfy-pdflatex -draftmode -interaction=nonstopmode --hjfy-dump-prose=prose.jsonl 
 ## Troubleshooting
 
 - **`Fatal format file error; I'm stymied` or `pdflatex.fmt` not found**:
-  - Make sure TeX Live is installed and `kpsewhich` is on your `PATH`.
-  - `hjfy-pdflatex` is built against **TeX Live 2026 (`pdfTeX 1.40.29`)**. If your host TeX Live has an older `pdflatex.fmt` format version, upgrade TeX Live or regenerate formats with `fmtutil-sys --byfmt pdflatex` (or `fmtutil-user --byfmt pdflatex`).
+  - Make sure TeX Live is installed (including `pdflatex.ini` / `latex-base`) and `kpsewhich` is on your `PATH`.
+  - `hjfy-pdflatex` automatically builds and caches a private compatible `pdflatex.fmt` when the host TeX Live is older than TeX Live 2026 (`pdfTeX 1.40.29`). You can customize the cache location with `HJFY_FMT_CACHE_DIR` or disable auto-caching with `HJFY_NO_AUTO_FMT=1`.
+  - If you installed TeX Live 2026 alongside an older distro TeX Live, put TeX Live 2026's `bin` directory ahead of `/usr/bin` in your `PATH` to reuse it directly.
 - **`CJK font initialization failed` / missing CJK glyphs**:
   - Install TeX Live's `fandol` fonts (`tlmgr install fandol`) or Noto CJK fonts (e.g., `sudo apt install fonts-noto-cjk` on Ubuntu/Debian), or pass `--cjk-serif /path/to/font.otf`.
 - **Cross-compiling Linux `x86_64` from macOS**:

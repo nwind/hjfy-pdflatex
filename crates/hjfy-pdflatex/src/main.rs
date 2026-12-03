@@ -4,6 +4,7 @@
 //! Kpathsea locates the host TeX Live `texmf.cnf` and `pdflatex.fmt`, and
 //! invokes the patched `pdfTeX 1.40.29` engine.
 
+mod fmt_compat;
 mod multipass;
 
 use std::env;
@@ -24,6 +25,7 @@ fn main() -> ExitCode {
     let mut no_multipass = false;
     let mut passthrough: Vec<String> = Vec::with_capacity(raw_args.len() + 3);
     let mut has_progname = false;
+    let mut progname_val = "pdflatex".to_owned();
     let mut has_fmt = false;
 
     // Set argv[0] to "pdflatex" on Unix so Kpathsea selects pdflatex.fmt & paths.
@@ -78,8 +80,17 @@ fn main() -> ExitCode {
         } else if arg == "--hjfy-no-multipass" {
             no_multipass = true;
         } else {
-            if arg.starts_with("-progname") || arg.starts_with("--progname") {
+            if let Some(v) = arg
+                .strip_prefix("-progname=")
+                .or_else(|| arg.strip_prefix("--progname="))
+            {
                 has_progname = true;
+                progname_val = v.to_owned();
+            } else if arg == "-progname" || arg == "--progname" {
+                has_progname = true;
+                if i + 1 < raw_args.len() {
+                    progname_val = raw_args[i + 1].clone();
+                }
             }
             if arg.starts_with("-fmt")
                 || arg.starts_with("--fmt")
@@ -87,6 +98,7 @@ fn main() -> ExitCode {
                 || arg.starts_with("--efmt")
                 || arg == "-ini"
                 || arg == "--ini"
+                || arg.starts_with('&')
             {
                 has_fmt = true;
             }
@@ -165,6 +177,22 @@ fn main() -> ExitCode {
     // Ensure Kpathsea finds host TeX Live's texmf.cnf even when hjfy-pdflatex is
     // located outside the TeX Live bin directory.
     ensure_texmfcnf();
+
+    // If the host `pdflatex.fmt` is missing or built by an older pdfTeX version
+    // (different string pool checksum), transparently build and use a private
+    // cached `pdflatex.fmt` without modifying host/user TeX Live format files.
+    if !is_info_flag && !has_fmt {
+        set_process_env("engine", "pdftex");
+        if let Some(cached_fmt) =
+            fmt_compat::resolve_compatible_pdflatex_fmt(&passthrough[0], &progname_val)
+        {
+            let fmt_stem = cached_fmt.with_extension("");
+            let fmt_arg = format!("-fmt={}", format_kpathsea_path(&fmt_stem));
+            if let Some(slot) = passthrough.iter_mut().find(|a| *a == "-fmt=pdflatex") {
+                *slot = fmt_arg;
+            }
+        }
+    }
 
     // Initialize Rust CJK core (non-fatal if only running --version or pure English).
     if let Err(err) = hjfy_cjk_ffi::init_with_config(cjk_cfg) {
@@ -282,7 +310,16 @@ fn ensure_texmfcnf() {
             let sep = if cfg!(windows) { ";" } else { ":" };
             let root_str = format_kpathsea_path(&root);
             let web2c_str = format_kpathsea_path(&web2c);
-            let val = format!("{root_str}{sep}{web2c_str}");
+            let mut cnf_dirs = Vec::with_capacity(3);
+            if cfg!(unix) && root == Path::new("/usr/share/texlive") {
+                let etc_web2c = Path::new("/etc/texmf/web2c");
+                if etc_web2c.is_dir() {
+                    cnf_dirs.push(format_kpathsea_path(etc_web2c));
+                }
+            }
+            cnf_dirs.push(root_str.clone());
+            cnf_dirs.push(web2c_str);
+            let val = cnf_dirs.join(sep);
             set_process_env("TEXMFCNF", &val);
             if env::var_os("TEXMFROOT").is_none() {
                 set_process_env("TEXMFROOT", &root_str);

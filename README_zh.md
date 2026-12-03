@@ -51,7 +51,9 @@
 
 `hjfy-pdflatex` 是一个独立的二进制程序，运行时复用你电脑上已安装的 TeX Live 宏包与 `pdflatex.fmt`。
 
-- **TeX Live 2026**（或兼容版本的 TeX Live，且 `pdflatex` / `kpsewhich` 在系统 `PATH` 中）。
+- **TeX Live**（`pdflatex` / `kpsewhich` 在系统 `PATH` 中）：
+  - 在 **TeX Live 2026** 上直接复用系统 `pdflatex.fmt`；
+  - 在**旧版 TeX Live**（如 Debian/Ubuntu `apt` 安装的发行版 TeX Live 或 TeX Live 2021–2025）上，首次运行会自动检测格式版本差异并生成一份私有缓存的 `pdflatex.fmt`，开箱即用且不污染系统原有 `pdflatex`。
 - **CJK 字体**（可选：程序会自动搜索 TeX Live 自带的 Fandol 字体、Noto CJK 以及 macOS / Windows / Linux 系统字体）。
 
 ---
@@ -191,8 +193,9 @@ hjfy-pdflatex -draftmode -interaction=nonstopmode --hjfy-dump-prose=prose.jsonl 
 ## 常见问题
 
 - **提示 `Fatal format file error; I'm stymied` 或找不到 `pdflatex.fmt`**：
-  - 请确认本机已安装 TeX Live，且 `kpsewhich` 在 `PATH` 中。
-  - `hjfy-pdflatex` 基于 **TeX Live 2026（`pdfTeX 1.40.29`）** 构建。如果旧版 TeX Live 的 `pdflatex.fmt` 格式不兼容，请升级到 TeX Live 2026，或运行 `fmtutil-sys --byfmt pdflatex`（或 `fmtutil-user --byfmt pdflatex`）重新生成格式文件。
+  - 请确认本机已安装 TeX Live（包含 `pdflatex.ini` / `latex` 基础宏包），且 `kpsewhich` 在 `PATH` 中。
+  - 当宿主机 TeX Live 低于 TeX Live 2026（`pdfTeX 1.40.29`）时，`hjfy-pdflatex` 会自动构建并缓存私有兼容的 `pdflatex.fmt`；可通过 `HJFY_FMT_CACHE_DIR` 指定缓存目录，或设置 `HJFY_NO_AUTO_FMT=1` 关闭该行为。
+  - 如果本机同时安装了官方 TeX Live 2026 和发行版旧版 TeX Live，请将 TeX Live 2026 的 `bin` 目录放在 `PATH` 最前面以直接复用。
 - **提示 `CJK font initialization failed` 或中文字符缺失**：
   - 请安装 TeX Live 的 Fandol 字体（`tlmgr install fandol`）或 Noto CJK 字体（Ubuntu/Debian：`sudo apt install fonts-noto-cjk`），或通过 `--cjk-serif` 手动指定字体文件路径。
 - **在 macOS 上交叉编译 Linux `x86_64` 版本**：

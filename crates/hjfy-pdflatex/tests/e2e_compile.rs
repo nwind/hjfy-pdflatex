@@ -459,3 +459,98 @@ VerbatimSecretToken = 42
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_auto_builds_cached_fmt_when_host_fmt_is_incompatible() {
+    let dir = std::env::temp_dir().join("hjfy_e2e_auto_fmt_compat");
+    let _ = fs::remove_dir_all(&dir);
+    let fake_fmt_dir = dir.join("fake_old_texlive_fmt");
+    // Include a space in the cache directory path to verify Windows/macOS paths with spaces.
+    let cache_dir = dir.join("fmt cache dir");
+    let work_dir = dir.join("work");
+    fs::create_dir_all(&fake_fmt_dir).unwrap();
+    fs::create_dir_all(&work_dir).unwrap();
+
+    // Synthesize an incompatible pdflatex.fmt (valid magic + "pdftex", older pool checksum).
+    let mut fake_fmt = Vec::new();
+    fake_fmt.extend_from_slice(&1_462_916_184u32.to_be_bytes()); // "W2TX"
+    fake_fmt.extend_from_slice(&8u32.to_be_bytes());
+    fake_fmt.extend_from_slice(b"pdftex\0\0");
+    fake_fmt.extend_from_slice(&123_456_789u32.to_be_bytes()); // mismatched pool checksum
+    fake_fmt.resize(1024, 0);
+    fs::write(fake_fmt_dir.join("pdflatex.fmt"), &fake_fmt).unwrap();
+
+    fs::write(
+        work_dir.join("compat.tex"),
+        r#"\documentclass{article}
+\begin{document}
+自动兼容旧版格式测试 (Auto-fmt compatibility OK): $E = mc^2$。
+\end{document}
+"#,
+    )
+    .unwrap();
+
+    // 1. Sanity check: with HJFY_NO_AUTO_FMT=1, reproduce the exact user error.
+    let fail_out = Command::new(bin_path())
+        .current_dir(&work_dir)
+        .env("TEXFORMATS", &fake_fmt_dir)
+        .env("HJFY_NO_AUTO_FMT", "1")
+        .arg("-interaction=nonstopmode")
+        .arg("compat.tex")
+        .output()
+        .expect("failed to invoke hjfy-pdflatex");
+    assert!(
+        !fail_out.status.success(),
+        "expected format mismatch failure when HJFY_NO_AUTO_FMT=1"
+    );
+    let fail_stdout = String::from_utf8_lossy(&fail_out.stdout);
+    assert!(
+        fail_stdout.contains("strings are different"),
+        "expected 'strings are different' error, got:\n{fail_stdout}"
+    );
+
+    // 2. Cold run with auto-fmt enabled: detects mismatch, builds private cache, compiles PDF.
+    let cold_out = Command::new(bin_path())
+        .current_dir(&work_dir)
+        .env("TEXFORMATS", &fake_fmt_dir)
+        .env("HJFY_FMT_CACHE_DIR", &cache_dir)
+        .arg("-interaction=nonstopmode")
+        .arg("compat.tex")
+        .output()
+        .expect("failed to invoke hjfy-pdflatex");
+    let cold_stderr = String::from_utf8_lossy(&cold_out.stderr);
+    assert!(
+        cold_out.status.success(),
+        "auto-fmt cold run failed:\nSTDOUT:\n{}\nSTDERR:\n{cold_stderr}",
+        String::from_utf8_lossy(&cold_out.stdout)
+    );
+    assert!(
+        cold_stderr.contains("building cached pdflatex.fmt"),
+        "expected cold build notice on stderr, got:\n{cold_stderr}"
+    );
+    assert!(work_dir.join("compat.pdf").is_file());
+
+    // 3. Warm run with same cache dir: reuses cached format without rebuilding.
+    let _ = fs::remove_file(work_dir.join("compat.pdf"));
+    let warm_out = Command::new(bin_path())
+        .current_dir(&work_dir)
+        .env("TEXFORMATS", &fake_fmt_dir)
+        .env("HJFY_FMT_CACHE_DIR", &cache_dir)
+        .arg("-interaction=nonstopmode")
+        .arg("compat.tex")
+        .output()
+        .expect("failed to invoke hjfy-pdflatex");
+    let warm_stderr = String::from_utf8_lossy(&warm_out.stderr);
+    assert!(
+        warm_out.status.success(),
+        "auto-fmt warm run failed:\nSTDOUT:\n{}\nSTDERR:\n{warm_stderr}",
+        String::from_utf8_lossy(&warm_out.stdout)
+    );
+    assert!(
+        !warm_stderr.contains("building cached pdflatex.fmt"),
+        "warm run should hit cached format without rebuilding:\n{warm_stderr}"
+    );
+    assert!(work_dir.join("compat.pdf").is_file());
+
+    let _ = fs::remove_dir_all(&dir);
+}
