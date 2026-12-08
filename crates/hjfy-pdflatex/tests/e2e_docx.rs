@@ -440,3 +440,111 @@ Water is H$_2$O, carbon isotope is ${}^{14}\mathrm{C}$, and fractional superscri
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_box_shifted_scripts_and_raggedright_front_matter_alignment() {
+    let dir = std::env::temp_dir().join("hjfy_e2e_docx_box_scripts_align");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+
+    // Simulate LaTeX2e 2026+ non-math \textsuperscript / \textsubscript (\raise/\lower\hbox)
+    // and Copernicus-style \raggedright / \flushleft front-matter layout.
+    let tex = r#"\documentclass{article}
+\makeatletter
+\def\maketitle{%
+  \begingroup
+    \raggedright
+    {\LARGE\bfseries\@title\par}%
+    {\large\flushleft\@author\par}%
+  \endgroup}
+\makeatother
+\title{Left Aligned Manuscript Title}
+\author{last first\leavevmode\raise 4.35pt\hbox{\fontsize{8}{8}\selectfont 1}, Alice\leavevmode\raise 4.35pt\hbox{\fontsize{8}{8}\selectfont 2,$\dagger$}\\
+{\normalsize\leavevmode\raise 3.63pt\hbox{\fontsize{7}{7}\selectfont 1}some institute, china}}
+\begin{document}
+\maketitle
+
+Water is H\lower 1.5pt\hbox{\fontsize{7}{7}\selectfont 2}O and typeset by \TeX.
+
+\begin{center}
+Centered body note.
+\end{center}
+
+\begin{flushright}
+Right aligned sign-off.
+\end{flushright}
+\end{document}
+"#;
+    fs::write(dir.join("boxed.tex"), tex).expect("write boxed.tex");
+
+    let out = Command::new(bin_path())
+        .current_dir(&dir)
+        .args([
+            "-halt-on-error",
+            "-interaction=nonstopmode",
+            "--hjfy-docx-only",
+            "boxed.tex",
+        ])
+        .output()
+        .expect("run hjfy-pdflatex --hjfy-docx-only");
+    assert!(
+        out.status.success(),
+        "boxed.tex failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let docx_path = dir.join("boxed.docx");
+    assert!(docx_path.is_file(), "expected boxed.docx");
+    let entries = read_zip_entries(&docx_path);
+    let doc_xml = String::from_utf8(entries["word/document.xml"].clone()).expect("utf8 doc xml");
+
+    // 1. Box-shifted author & affiliation markers emit native Word superscript without double-shrunk 8pt/7pt sizes
+    assert!(
+        doc_xml.contains("<w:vertAlign w:val=\"superscript\"/></w:rPr><w:t xml:space=\"preserve\">1</w:t>"),
+        "expected native superscript 1 for author/affil marker:\n{doc_xml}"
+    );
+    assert!(
+        doc_xml.contains("<w:vertAlign w:val=\"superscript\"/></w:rPr><w:t xml:space=\"preserve\">2,</w:t>"),
+        "expected native superscript 2, in mixed raised box:\n{doc_xml}"
+    );
+    assert!(
+        doc_xml.contains("<w:vertAlign w:val=\"superscript\"/></w:rPr><w:t xml:space=\"preserve\">†</w:t>"),
+        "expected native superscript † for inline math inside raised box:\n{doc_xml}"
+    );
+    assert!(
+        !doc_xml.contains("<w:sz w:val=\"16\"/>") && !doc_xml.contains("<w:sz w:val=\"14\"/>"),
+        "superscript/subscript runs must not emit double-shrunk 8pt/7pt sizes:\n{doc_xml}"
+    );
+
+    // 2. Box-shifted subscript works while full-size \TeX stays on the baseline
+    assert!(
+        doc_xml.contains("<w:vertAlign w:val=\"subscript\"/></w:rPr><w:t xml:space=\"preserve\">2</w:t>"),
+        "expected native subscript 2 for H2O:\n{doc_xml}"
+    );
+    assert!(
+        doc_xml.contains("typeset by TEX."),
+        "expected \\TeX to remain baseline text without subscripting E:\n{doc_xml}"
+    );
+
+    // 3. Explicit \raggedright / \flushleft front matter overrides Title/Author centered style,
+    //    and \begin{center} / \begin{flushright} preserve body alignment.
+    assert!(
+        doc_xml.contains("<w:pStyle w:val=\"Title\"/><w:jc w:val=\"left\"/>"),
+        "expected left alignment on raggedright Title:\n{doc_xml}"
+    );
+    assert!(
+        doc_xml.contains("<w:pStyle w:val=\"Author\"/><w:jc w:val=\"left\"/>"),
+        "expected left alignment on flushleft Author/Affiliation:\n{doc_xml}"
+    );
+    assert!(
+        doc_xml.contains("<w:pPr><w:jc w:val=\"center\"/></w:pPr><w:r><w:t xml:space=\"preserve\">Centered body note.</w:t></w:r>"),
+        "expected center alignment on center env:\n{doc_xml}"
+    );
+    assert!(
+        doc_xml.contains("<w:pPr><w:jc w:val=\"right\"/></w:pPr><w:r><w:t xml:space=\"preserve\">Right aligned sign-off.</w:t></w:r>"),
+        "expected right alignment on flushright env:\n{doc_xml}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

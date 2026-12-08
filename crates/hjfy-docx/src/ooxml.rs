@@ -16,7 +16,7 @@ use zip::write::SimpleFileOptions;
 use crate::ir::{
     ANCHOR_IMAGE, ANCHOR_MATH, ANCHOR_PAR, ANCHOR_TABLE_START, BlockRole, CapturedFootnote,
     CapturedImage, CapturedParagraph, CapturedTable, CellAlign, CommittedBlock, HandleId,
-    InlineNode, LinkTarget, RunStyle,
+    InlineNode, LinkTarget, ParAlign, RunStyle,
 };
 use crate::math_noad::CapturedMath;
 use crate::media::{MediaFormat, PreparedMedia, is_full_width_image, prepare_media};
@@ -965,9 +965,37 @@ fn emit_paragraph(
         BlockRole::BibliographyItem => Some("BibliographyItem"),
     };
 
+    let style_default_align = match par.role {
+        BlockRole::Title
+        | BlockRole::Author
+        | BlockRole::Date
+        | BlockRole::AbstractTitle => ParAlign::Center,
+        BlockRole::Heading(_) | BlockRole::CodeBlock => ParAlign::Left,
+        _ => ParAlign::Default,
+    };
+    let explicit_par_jc = if align_override.is_none()
+        && !is_image_only
+        && par.align != ParAlign::Default
+        && par.align != style_default_align
+    {
+        match par.align {
+            ParAlign::Left => Some("left"),
+            ParAlign::Center => Some("center"),
+            ParAlign::Right => Some("right"),
+            ParAlign::Default => None,
+        }
+    } else {
+        None
+    };
+
     let has_list = matches!(par.role, BlockRole::ListItem { .. })
         || (matches!(par.role, BlockRole::ListContinuation { .. }) && in_active_list);
-    if style_id.is_some() || has_list || align_override.is_some() || is_image_only {
+    if style_id.is_some()
+        || has_list
+        || align_override.is_some()
+        || is_image_only
+        || explicit_par_jc.is_some()
+    {
         out.push_str("<w:pPr>");
         if let Some(sid) = style_id {
             out.push_str("<w:pStyle w:val=\"");
@@ -1008,6 +1036,10 @@ fn emit_paragraph(
             out.push_str("<w:spacing w:before=\"15\" w:after=\"15\" w:line=\"210\" w:lineRule=\"auto\"/>");
         } else if is_image_only {
             out.push_str("<w:keepNext/><w:jc w:val=\"center\"/><w:spacing w:before=\"60\" w:after=\"40\"/>");
+        } else if let Some(jc) = explicit_par_jc {
+            out.push_str("<w:jc w:val=\"");
+            out.push_str(jc);
+            out.push_str("\"/>");
         }
         out.push_str("</w:pPr>");
     }
@@ -1124,7 +1156,9 @@ fn emit_inline(
         InlineNode::Text { text, style } => {
             emit_text_run(out, text, style, suppress_explicit_bold_size, false, size_override);
         }
-        InlineNode::Math { math_id, .. } => {
+        InlineNode::Math {
+            math_id, vshift_sp, ..
+        } => {
             if let Some(math) = arena.maths.get(math_id) {
                 if let Some(url_text) = try_extract_url_math_text(math, false) {
                     let style = RunStyle {
@@ -1134,7 +1168,15 @@ fn emit_inline(
                     emit_text_run(out, &url_text, &style, false, false, size_override);
                 } else if let Some(ul_text) = try_extract_plain_underline_text(math) {
                     emit_underlined_text_run(out, &ul_text, size_override);
-                } else if let Some(script) = try_extract_plain_empty_base_script(math, arena) {
+                } else if let Some(script) = try_extract_plain_empty_base_script(math, arena)
+                    .or_else(|| {
+                        if *vshift_sp != 0 {
+                            try_extract_plain_boxed_script(math, arena, *vshift_sp < 0)
+                        } else {
+                            None
+                        }
+                    })
+                {
                     emit_plain_script_run(
                         out,
                         &script,
@@ -1191,7 +1233,9 @@ fn emit_inline(
                             size_override,
                         );
                     }
-                    InlineNode::Math { math_id, .. } if is_external => {
+                    InlineNode::Math {
+                        math_id, vshift_sp, ..
+                    } if is_external => {
                         if let Some(math) = arena.maths.get(math_id) {
                             if let Some(url_text) = try_extract_url_math_text(math, true) {
                                 let style = RunStyle {
@@ -1200,7 +1244,13 @@ fn emit_inline(
                                 };
                                 emit_text_run(out, &url_text, &style, false, true, size_override);
                             } else if let Some(script) =
-                                try_extract_plain_empty_base_script(math, arena)
+                                try_extract_plain_empty_base_script(math, arena).or_else(|| {
+                                    if *vshift_sp != 0 {
+                                        try_extract_plain_boxed_script(math, arena, *vshift_sp < 0)
+                                    } else {
+                                        None
+                                    }
+                                })
                             {
                                 emit_plain_script_run(
                                     out,
@@ -1420,6 +1470,32 @@ fn try_extract_plain_empty_base_script(
 
     let mut state = PlainScriptCollectState::default();
     if !collect_plain_script_text(script_nodes, arena, &mut state, 0) {
+        return None;
+    }
+    if state.text.trim().is_empty() {
+        return None;
+    }
+    Some(PlainEmptyBaseScript {
+        text: state.text,
+        is_sup,
+        bold: state.saw_bold && !state.saw_non_bold,
+        italic: state.saw_explicit_italic && !state.saw_non_italic,
+    })
+}
+
+/// Detects plain symbol inline math nested inside a raised/lowered TeX hbox
+/// (e.g. LaTeX2e 2026+ `\textsuperscript{2,$\dagger$}` where `$\dagger$` sits directly
+/// inside `\raise...\hbox{...}` instead of a math `Scripts` noad).
+fn try_extract_plain_boxed_script(
+    math: &crate::math_noad::CapturedMath,
+    arena: &DocumentArena,
+    is_sup: bool,
+) -> Option<PlainEmptyBaseScript> {
+    if math.is_display || math.nodes.is_empty() {
+        return None;
+    }
+    let mut state = PlainScriptCollectState::default();
+    if !collect_plain_script_text(&math.nodes, arena, &mut state, 0) {
         return None;
     }
     if state.text.trim().is_empty() {
@@ -2926,6 +3002,7 @@ mod tests {
             &InlineNode::Math {
                 math_id: 10,
                 is_display: false,
+                vshift_sp: 0,
             },
             &arena,
             &mut rels,
@@ -3008,5 +3085,119 @@ mod tests {
         bb_sup.push_op(MATH_OP_SYMBOL, b'R' as u32, 16 << 8, "msbm10");
         bb_sup.push_op(MATH_OP_SUP_END, 0, 0, "");
         assert_eq!(try_extract_plain_empty_base_script(&bb_sup.finish(), &arena), None);
+
+        // 5. Inline symbol math inside a raised hbox (LaTeX2e 2026+ `\textsuperscript{2,$\dagger$}`)
+        let mut boxed_dag = MathTreeBuilder::new(19, false);
+        boxed_dag.push_op(MATH_OP_SYMBOL, 0x79, (18 << 8) | 2, "cmsy10"); // `†`
+        arena.maths.insert(19, boxed_dag.finish());
+        let mut dag_xml = String::new();
+        emit_inline(
+            &mut dag_xml,
+            &InlineNode::Math {
+                math_id: 19,
+                is_display: false,
+                vshift_sp: -237_825,
+            },
+            &arena,
+            &mut rels,
+            false,
+            false,
+            None,
+        );
+        assert_eq!(
+            dag_xml,
+            "<w:r><w:rPr><w:vertAlign w:val=\"superscript\"/></w:rPr><w:t xml:space=\"preserve\">†</w:t></w:r>"
+        );
+    }
+
+    #[test]
+    fn emits_explicit_paragraph_alignment_overrides() {
+        let arena = DocumentArena::default();
+        let mut rels = RelRegistry::new();
+
+        // Left-aligned Author overrides Author style's centered default
+        let mut left_author = CapturedParagraph::new(
+            1,
+            BlockRole::Author,
+            "document".to_owned(),
+            "@author".to_owned(),
+            12 * 65536,
+            false,
+        );
+        left_author.align = ParAlign::Left;
+        left_author.inlines.push(InlineNode::Text {
+            text: "last first".to_owned(),
+            style: RunStyle::default(),
+        });
+        let mut xml = String::new();
+        emit_paragraph(
+            &mut xml,
+            &left_author,
+            &arena,
+            &mut rels,
+            None,
+            false,
+            None,
+            None,
+            false,
+            &[],
+        );
+        assert!(
+            xml.contains("<w:pStyle w:val=\"Author\"/><w:jc w:val=\"left\"/>"),
+            "expected left jc override on Author:\n{xml}"
+        );
+
+        // Centered Author matches Author style default -> no redundant <w:jc>
+        let mut center_author = left_author.clone();
+        center_author.align = ParAlign::Center;
+        let mut xml_c = String::new();
+        emit_paragraph(
+            &mut xml_c,
+            &center_author,
+            &arena,
+            &mut rels,
+            None,
+            false,
+            None,
+            None,
+            false,
+            &[],
+        );
+        assert!(
+            !xml_c.contains("<w:jc"),
+            "unexpected redundant jc on centered Author:\n{xml_c}"
+        );
+
+        // Right-aligned body paragraph emits <w:jc w:val="right"/>
+        let mut right_par = CapturedParagraph::new(
+            2,
+            BlockRole::Paragraph,
+            "flushright".to_owned(),
+            String::new(),
+            10 * 65536,
+            false,
+        );
+        right_par.align = ParAlign::Right;
+        right_par.inlines.push(InlineNode::Text {
+            text: "Signature".to_owned(),
+            style: RunStyle::default(),
+        });
+        let mut xml_r = String::new();
+        emit_paragraph(
+            &mut xml_r,
+            &right_par,
+            &arena,
+            &mut rels,
+            None,
+            false,
+            None,
+            None,
+            false,
+            &[],
+        );
+        assert!(
+            xml_r.contains("<w:pPr><w:jc w:val=\"right\"/></w:pPr>"),
+            "expected right jc on flushright paragraph:\n{xml_r}"
+        );
     }
 }

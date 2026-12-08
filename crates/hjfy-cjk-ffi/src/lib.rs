@@ -546,6 +546,7 @@ pub extern "C" fn hjfy_docx_enabled() -> c_int {
 /// # Safety
 /// Non-null string pointers must be valid for their corresponding lengths.
 #[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn hjfy_docx_begin_par(
     env_name: *const c_char,
     env_len: usize,
@@ -554,10 +555,18 @@ pub unsafe extern "C" fn hjfy_docx_begin_par(
     font_size_sp: i32,
     list_depth: u8,
     is_restricted_cell: u8,
+    align: u8,
 ) -> u32 {
     let env = unsafe { slice_str_or_empty(env_name, env_len) };
     let chain = unsafe { slice_str_or_empty(macro_chain, chain_len) };
-    hjfy_docx::collector::begin_par(env, chain, font_size_sp, list_depth, is_restricted_cell != 0)
+    hjfy_docx::collector::begin_par(
+        env,
+        chain,
+        font_size_sp,
+        list_depth,
+        is_restricted_cell != 0,
+        align,
+    )
 }
 
 /// # Safety
@@ -573,12 +582,23 @@ pub unsafe extern "C" fn hjfy_docx_par_push_char(
     nfss_ser: *const c_char,
     nfss_shp: *const c_char,
     font_size_sp: i32,
+    vshift_sp: i32,
 ) {
     let tfn = unsafe { c_str_or_empty(tex_font_name) };
     let fam = unsafe { c_str_or_empty(nfss_fam) };
     let ser = unsafe { c_str_or_empty(nfss_ser) };
     let shp = unsafe { c_str_or_empty(nfss_shp) };
-    hjfy_docx::collector::par_push_char(par_id, cp, is_cjk != 0, tfn, fam, ser, shp, font_size_sp);
+    hjfy_docx::collector::par_push_char(
+        par_id,
+        cp,
+        is_cjk != 0,
+        tfn,
+        fam,
+        ser,
+        shp,
+        font_size_sp,
+        vshift_sp,
+    );
 }
 
 #[unsafe(no_mangle)]
@@ -587,8 +607,13 @@ pub extern "C" fn hjfy_docx_par_push_space(par_id: u32) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn hjfy_docx_par_push_math_ref(par_id: u32, math_id: u32, is_display: u8) {
-    hjfy_docx::collector::par_push_math_ref(par_id, math_id, is_display != 0);
+pub extern "C" fn hjfy_docx_par_push_math_ref(
+    par_id: u32,
+    math_id: u32,
+    is_display: u8,
+    vshift_sp: i32,
+) {
+    hjfy_docx::collector::par_push_math_ref(par_id, math_id, is_display != 0, vshift_sp);
 }
 
 #[unsafe(no_mangle)]

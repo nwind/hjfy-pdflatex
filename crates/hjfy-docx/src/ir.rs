@@ -27,6 +27,9 @@ pub struct RunStyle {
     pub color_hex: Option<String>,
     pub superscript: bool,
     pub subscript: bool,
+    /// Transient vertical box shift in TeX scaled points (`< 0` = `\raise`, `> 0` = `\lower`),
+    /// resolved to `superscript` / `subscript` during `refine_paragraph_post_capture`.
+    pub vshift_sp: i32,
 }
 
 impl RunStyle {
@@ -136,6 +139,7 @@ impl RunStyle {
             color_hex: None,
             superscript: false,
             subscript: false,
+            vshift_sp: 0,
         }
     }
 }
@@ -157,6 +161,9 @@ pub enum InlineNode {
     Math {
         math_id: HandleId,
         is_display: bool,
+        /// Non-zero when the inline math sits inside a raised (`< 0`) or lowered (`> 0`) TeX hbox
+        /// (e.g. LaTeX2e 2026+ `\textsuperscript{2,$\dagger$}`).
+        vshift_sp: i32,
     },
     Image {
         image_id: HandleId,
@@ -189,6 +196,27 @@ pub enum BlockRole {
     BibliographyItem,
 }
 
+/// Paragraph horizontal alignment detected from TeX `\leftskip` / `\rightskip` glue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ParAlign {
+    #[default]
+    Default,
+    Left,
+    Center,
+    Right,
+}
+
+impl ParAlign {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Left,
+            2 => Self::Center,
+            3 => Self::Right,
+            _ => Self::Default,
+        }
+    }
+}
+
 /// A captured pre-linebreak paragraph (or restricted horizontal cell list).
 #[derive(Debug, Clone)]
 pub struct CapturedParagraph {
@@ -198,6 +226,7 @@ pub struct CapturedParagraph {
     pub macro_chain: String,
     pub font_size_sp: i32,
     pub list_depth: u8,
+    pub align: ParAlign,
     pub is_restricted_cell: bool,
     pub inlines: Vec<InlineNode>,
     pub bookmarks: Vec<String>,
@@ -223,6 +252,7 @@ impl CapturedParagraph {
             macro_chain,
             font_size_sp,
             list_depth: 0,
+            align: ParAlign::Default,
             is_restricted_cell,
             inlines: Vec::new(),
             bookmarks: Vec::new(),

@@ -21,7 +21,7 @@ use crate::ir::{
     ANCHOR_DISPLAY_MATH_END, ANCHOR_FOOTNOTE, ANCHOR_IMAGE, ANCHOR_MATH, ANCHOR_PAR,
     ANCHOR_TABLE_END, ANCHOR_TABLE_START, BlockRole, CapturedFootnote, CapturedImage,
     CapturedParagraph, CapturedTable, CapturedTableCell, CapturedTableRow, CellAlign,
-    CommittedBlock, HandleId, InlineNode, LinkTarget, RunStyle,
+    CommittedBlock, HandleId, InlineNode, LinkTarget, ParAlign, RunStyle,
 };
 use crate::math_noad::{CapturedMath, MathTreeBuilder};
 use crate::ooxml::{DocxError, DocumentArena, write_docx};
@@ -133,6 +133,7 @@ impl DocxCollector {
         font_size_sp: i32,
         list_depth: u8,
         is_restricted_cell: bool,
+        align: u8,
     ) -> HandleId {
         let id = self.alloc_id();
         let role = if is_restricted_cell {
@@ -149,6 +150,7 @@ impl DocxCollector {
             is_restricted_cell,
         );
         par.list_depth = list_depth;
+        par.align = ParAlign::from_u8(align);
         self.paragraphs.insert(id, par);
         id
     }
@@ -164,6 +166,7 @@ impl DocxCollector {
         nfss_ser: &str,
         nfss_shp: &str,
         font_size_sp: i32,
+        vshift_sp: i32,
     ) {
         let Some(par) = self.paragraphs.get_mut(&par_id) else {
             return;
@@ -175,13 +178,14 @@ impl DocxCollector {
                 && let Some(base_ch) = decoded_base.chars().next()
                 && let Some(composed) = compose_tex_accent(acc_cp, &acc_font, base_ch)
             {
-                let style = RunStyle::from_nfss(
+                let mut style = RunStyle::from_nfss(
                     nfss_fam,
                     nfss_ser,
                     nfss_shp,
                     tex_font_name,
                     font_size_sp,
                 );
+                style.vshift_sp = vshift_sp;
                 par.push_inline(InlineNode::Text {
                     text: composed,
                     style,
@@ -192,7 +196,10 @@ impl DocxCollector {
             if let Some(acc_txt) = decode_text_char(acc_cp, false, &acc_font) {
                 par.push_inline(InlineNode::Text {
                     text: acc_txt,
-                    style: RunStyle::default(),
+                    style: RunStyle {
+                        vshift_sp,
+                        ..Default::default()
+                    },
                 });
             }
         }
@@ -205,7 +212,9 @@ impl DocxCollector {
         let Some(text) = decode_text_char(cp, is_cjk, tex_font_name) else {
             return;
         };
-        let style = RunStyle::from_nfss(nfss_fam, nfss_ser, nfss_shp, tex_font_name, font_size_sp);
+        let mut style =
+            RunStyle::from_nfss(nfss_fam, nfss_ser, nfss_shp, tex_font_name, font_size_sp);
+        style.vshift_sp = vshift_sp;
         par.push_inline(InlineNode::Text { text, style });
     }
 
@@ -239,7 +248,16 @@ impl DocxCollector {
         };
         if needs_space {
             let style = match target.last() {
-                Some(InlineNode::Text { style, .. }) => style.clone(),
+                Some(InlineNode::Text { style, .. }) => {
+                    let mut s = style.clone();
+                    if s.vshift_sp != 0 || s.superscript || s.subscript {
+                        s.vshift_sp = 0;
+                        s.superscript = false;
+                        s.subscript = false;
+                        s.font_size_half_pt = None;
+                    }
+                    s
+                }
                 _ => RunStyle {
                     monospace: is_code,
                     ..Default::default()
@@ -252,12 +270,19 @@ impl DocxCollector {
         }
     }
 
-    fn par_push_math_ref(&mut self, par_id: HandleId, math_id: HandleId, is_display: bool) {
+    fn par_push_math_ref(
+        &mut self,
+        par_id: HandleId,
+        math_id: HandleId,
+        is_display: bool,
+        vshift_sp: i32,
+    ) {
         self.owned_by_parent.insert((ANCHOR_MATH, math_id));
         if let Some(par) = self.paragraphs.get_mut(&par_id) {
             par.push_inline(InlineNode::Math {
                 math_id,
                 is_display,
+                vshift_sp,
             });
         }
     }
@@ -863,8 +888,14 @@ fn refine_paragraph_post_capture(par: &mut CapturedParagraph, first_is_math_bull
         *text = trimmed;
     }
 
+    // Convert shifted inline TeX hboxes (`\raise`/`\lower`, e.g. LaTeX2e 2026+ non-math
+    // `\textsuperscript`/`\textsubscript` and `\raisebox`) into native Word superscript/subscript
+    // runs before footnote-mark deduplication so LaTeX2e 2026+ `\@makefnmark` is also handled.
+    resolve_box_scripts(par);
+
     // Remove redundant LaTeX superscript footnote mark (e.g. Hfootnote_1 or REVTeX
-    // `figure.5.footnote.3` link, or bare superscript math) immediately preceding a native Word FootnoteRef.
+    // `figure.5.footnote.3` link, bare superscript math, or LaTeX2e 2026+ text-mode
+    // `\textsuperscript` mark) immediately preceding a native Word FootnoteRef.
     let mut cleaned = Vec::with_capacity(par.inlines.len());
     for node in par.inlines.drain(..) {
         if matches!(node, InlineNode::FootnoteRef { .. }) {
@@ -874,6 +905,11 @@ fn refine_paragraph_post_capture(par: &mut CapturedParagraph, first_is_math_bull
                     ..
                 }) => anchor.to_ascii_lowercase().contains("footnote"),
                 Some(InlineNode::Math { .. }) => true,
+                Some(InlineNode::Text { text, style })
+                    if style.superscript && text.trim().chars().count() <= 4 =>
+                {
+                    true
+                }
                 _ => false,
             };
             if drop_prev {
@@ -1036,6 +1072,138 @@ fn refine_paragraph_post_capture(par: &mut CapturedParagraph, first_is_math_bull
     });
 }
 
+fn collect_unshifted_font_counts(nodes: &[InlineNode], counts: &mut HashMap<u32, usize>) {
+    for node in nodes {
+        match node {
+            InlineNode::Text { text, style } if style.vshift_sp == 0 => {
+                let n = text.chars().filter(|c| !c.is_whitespace()).count();
+                if n > 0
+                    && let Some(hp) = style.font_size_half_pt
+                {
+                    *counts.entry(hp).or_insert(0) += n;
+                }
+            }
+            InlineNode::Hyperlink { children, .. } => {
+                collect_unshifted_font_counts(children, counts);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn apply_box_scripts_to_inlines(
+    nodes: &mut Vec<InlineNode>,
+    base_hp: u32,
+    base_sp: i32,
+    is_restricted_cell: bool,
+) {
+    let restored_base_hp = if !(18..=22).contains(&base_hp) {
+        Some(base_hp)
+    } else {
+        None
+    };
+
+    for node in nodes.iter_mut() {
+        match node {
+            InlineNode::Text { text, style } => {
+                let vshift = style.vshift_sp;
+                style.vshift_sp = 0;
+                if vshift == 0 {
+                    continue;
+                }
+                let run_hp = style.font_size_half_pt.unwrap_or(base_hp);
+                let smaller = run_hp < base_hp || base_hp <= 12;
+                let trimmed_chars = text.trim().chars().count();
+                if vshift < 0 {
+                    let lift = vshift.saturating_neg();
+                    let in_range = lift >= 65536 && lift <= (base_sp * 6) / 5;
+                    let short_raised_marker = !is_restricted_cell
+                        && trimmed_chars > 0
+                        && trimmed_chars <= 8
+                        && lift >= base_sp / 5
+                        && lift <= (base_sp * 3) / 4;
+                    if in_range && (smaller || short_raised_marker) {
+                        style.superscript = true;
+                        style.subscript = false;
+                        // Avoid Word double-shrinking TeX's already-reduced \sf@size.
+                        style.font_size_half_pt = restored_base_hp;
+                    }
+                } else {
+                    let drop = vshift;
+                    let in_range = drop >= 52428 && drop <= (base_sp * 4) / 5;
+                    // Require smaller font size for lowered boxes so \TeX (\lower.5ex\hbox{E})
+                    // and full-size table \raisebox{-1.5ex}{Header} stay on the baseline.
+                    if in_range && smaller {
+                        style.subscript = true;
+                        style.superscript = false;
+                        style.font_size_half_pt = restored_base_hp;
+                    }
+                }
+            }
+            InlineNode::Math {
+                is_display,
+                vshift_sp,
+                ..
+            } => {
+                let vshift = *vshift_sp;
+                if *is_display || vshift == 0 {
+                    *vshift_sp = 0;
+                } else if vshift < 0 {
+                    let lift = vshift.saturating_neg();
+                    if !(lift >= 65536 && lift <= (base_sp * 6) / 5) {
+                        *vshift_sp = 0;
+                    }
+                } else if !(vshift >= 52428 && vshift <= (base_sp * 4) / 5) {
+                    *vshift_sp = 0;
+                }
+            }
+            InlineNode::Hyperlink { children, .. } => {
+                apply_box_scripts_to_inlines(children, base_hp, base_sp, is_restricted_cell);
+            }
+            _ => {}
+        }
+    }
+
+    // Re-coalesce adjacent text runs whose styles became identical after clearing vshift_sp
+    // (e.g. `\TeX` after `E` stays unshifted, or adjacent superscript runs).
+    let mut merged: Vec<InlineNode> = Vec::with_capacity(nodes.len());
+    for node in nodes.drain(..) {
+        if let InlineNode::Text { text, style } = node {
+            if let Some(InlineNode::Text {
+                text: prev_text,
+                style: prev_style,
+            }) = merged.last_mut()
+                && prev_style == &style
+            {
+                prev_text.push_str(&text);
+                continue;
+            }
+            merged.push(InlineNode::Text { text, style });
+        } else {
+            merged.push(node);
+        }
+    }
+    *nodes = merged;
+}
+
+fn resolve_box_scripts(par: &mut CapturedParagraph) {
+    let mut counts: HashMap<u32, usize> = HashMap::new();
+    collect_unshifted_font_counts(&par.inlines, &mut counts);
+    let fallback_hp = if par.font_size_sp > 0 {
+        (((par.font_size_sp as i64) * 2 + 32768) / 65536).clamp(10, 144) as u32
+    } else {
+        20
+    };
+    let base_hp = counts
+        .into_iter()
+        .max_by_key(|&(hp, cnt)| (cnt, hp))
+        .map(|(hp, _)| hp)
+        .unwrap_or(fallback_hp);
+    let base_sp = (base_hp as i32) * 32768;
+    let is_restricted = par.is_restricted_cell;
+    apply_box_scripts_to_inlines(&mut par.inlines, base_hp, base_sp, is_restricted);
+}
+
 fn promote_role_from_bookmarks(par: &mut CapturedParagraph) {
     if par.role == BlockRole::Paragraph && !par.is_restricted_cell {
         // Avoid promoting long run-in subsection paragraphs (e.g. `amsart` `\subsection`)
@@ -1122,12 +1290,14 @@ pub fn is_docx_enabled() -> bool {
     DOCX_ENABLED.load(Ordering::Relaxed)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn begin_par(
     env_name: &str,
     macro_chain: &str,
     font_size_sp: i32,
     list_depth: u8,
     is_restricted_cell: bool,
+    align: u8,
 ) -> HandleId {
     if !is_docx_enabled() {
         return 0;
@@ -1135,7 +1305,16 @@ pub fn begin_par(
     COLLECTOR
         .get()
         .and_then(|m| m.lock().ok())
-        .map(|mut g| g.begin_par(env_name, macro_chain, font_size_sp, list_depth, is_restricted_cell))
+        .map(|mut g| {
+            g.begin_par(
+                env_name,
+                macro_chain,
+                font_size_sp,
+                list_depth,
+                is_restricted_cell,
+                align,
+            )
+        })
         .unwrap_or(0)
 }
 
@@ -1149,6 +1328,7 @@ pub fn par_push_char(
     nfss_ser: &str,
     nfss_shp: &str,
     font_size_sp: i32,
+    vshift_sp: i32,
 ) {
     if !is_docx_enabled() || par_id == 0 {
         return;
@@ -1165,6 +1345,7 @@ pub fn par_push_char(
             nfss_ser,
             nfss_shp,
             font_size_sp,
+            vshift_sp,
         );
     }
 }
@@ -1180,14 +1361,19 @@ pub fn par_push_space(par_id: HandleId) {
     }
 }
 
-pub fn par_push_math_ref(par_id: HandleId, math_id: HandleId, is_display: bool) {
+pub fn par_push_math_ref(
+    par_id: HandleId,
+    math_id: HandleId,
+    is_display: bool,
+    vshift_sp: i32,
+) {
     if !is_docx_enabled() || par_id == 0 || math_id == 0 {
         return;
     }
     if let Some(m) = COLLECTOR.get()
         && let Ok(mut g) = m.lock()
     {
-        g.par_push_math_ref(par_id, math_id, is_display);
+        g.par_push_math_ref(par_id, math_id, is_display, vshift_sp);
     }
 }
 
@@ -1509,5 +1695,168 @@ mod tests {
         });
         refine_paragraph_post_capture(&mut cont, false);
         assert_eq!(cont.role, BlockRole::ListContinuation { level: 0 });
+    }
+
+    #[test]
+    fn resolves_box_shifted_superscript_and_subscript_without_double_shrink() {
+        // 1. Author `last first` (12pt) + raised `1` (8pt, -4.35pt): superscript without 8pt double-shrink
+        let mut author = CapturedParagraph::new(
+            10,
+            BlockRole::Author,
+            "document".to_owned(),
+            "@author".to_owned(),
+            12 * 65536,
+            false,
+        );
+        author.inlines.push(InlineNode::Text {
+            text: "last first".to_owned(),
+            style: RunStyle {
+                font_size_half_pt: Some(24),
+                ..Default::default()
+            },
+        });
+        author.inlines.push(InlineNode::Text {
+            text: "1".to_owned(),
+            style: RunStyle {
+                font_size_half_pt: Some(16),
+                vshift_sp: -285_388,
+                ..Default::default()
+            },
+        });
+        refine_paragraph_post_capture(&mut author, false);
+        assert_eq!(author.inlines.len(), 2);
+        match &author.inlines[1] {
+            InlineNode::Text { text, style } => {
+                assert_eq!(text, "1");
+                assert!(style.superscript);
+                assert!(!style.subscript);
+                assert_eq!(style.vshift_sp, 0);
+                assert_eq!(style.font_size_half_pt, Some(24));
+            }
+            other => panic!("expected superscript text run, got {other:?}"),
+        }
+
+        // 2. Leading affiliation marker `1` (7pt, -3.63pt) before `some institute, china` (10pt)
+        let mut affil = CapturedParagraph::new(
+            11,
+            BlockRole::Author,
+            "document".to_owned(),
+            "@author".to_owned(),
+            10 * 65536,
+            false,
+        );
+        affil.inlines.push(InlineNode::Text {
+            text: "1".to_owned(),
+            style: RunStyle {
+                font_size_half_pt: Some(14),
+                vshift_sp: -237_825,
+                ..Default::default()
+            },
+        });
+        affil.inlines.push(InlineNode::Text {
+            text: "some institute, china".to_owned(),
+            style: RunStyle {
+                font_size_half_pt: Some(20),
+                ..Default::default()
+            },
+        });
+        refine_paragraph_post_capture(&mut affil, false);
+        match &affil.inlines[0] {
+            InlineNode::Text { text, style } => {
+                assert_eq!(text, "1");
+                assert!(style.superscript);
+                assert_eq!(style.font_size_half_pt, None);
+            }
+            other => panic!("expected leading superscript run, got {other:?}"),
+        }
+
+        // 3. Lowered smaller `2` -> subscript (`H_2O`), while full-size `\TeX` lowered `E` stays baseline
+        let mut chem = CapturedParagraph::new(
+            12,
+            BlockRole::Paragraph,
+            "document".to_owned(),
+            String::new(),
+            10 * 65536,
+            false,
+        );
+        chem.inlines.push(InlineNode::Text {
+            text: "H".to_owned(),
+            style: RunStyle {
+                font_size_half_pt: Some(20),
+                ..Default::default()
+            },
+        });
+        chem.inlines.push(InlineNode::Text {
+            text: "2".to_owned(),
+            style: RunStyle {
+                font_size_half_pt: Some(14),
+                vshift_sp: 98_304,
+                ..Default::default()
+            },
+        });
+        chem.inlines.push(InlineNode::Text {
+            text: "O and T".to_owned(),
+            style: RunStyle {
+                font_size_half_pt: Some(20),
+                ..Default::default()
+            },
+        });
+        chem.inlines.push(InlineNode::Text {
+            text: "E".to_owned(),
+            style: RunStyle {
+                font_size_half_pt: Some(20),
+                vshift_sp: 141_000,
+                ..Default::default()
+            },
+        });
+        chem.inlines.push(InlineNode::Text {
+            text: "X".to_owned(),
+            style: RunStyle {
+                font_size_half_pt: Some(20),
+                ..Default::default()
+            },
+        });
+        refine_paragraph_post_capture(&mut chem, false);
+        assert_eq!(chem.inlines.len(), 3);
+        assert!(matches!(
+            &chem.inlines[1],
+            InlineNode::Text { text, style } if text == "2" && style.subscript && style.font_size_half_pt.is_none()
+        ));
+        assert!(matches!(
+            &chem.inlines[2],
+            InlineNode::Text { text, style } if text == "O and TEX" && !style.subscript
+        ));
+
+        // 4. LaTeX2e 2026+ text-mode superscript footnote mark deduplicates before FootnoteRef
+        let mut fn_par = CapturedParagraph::new(
+            13,
+            BlockRole::Paragraph,
+            "document".to_owned(),
+            String::new(),
+            10 * 65536,
+            false,
+        );
+        fn_par.inlines.push(InlineNode::Text {
+            text: "word".to_owned(),
+            style: RunStyle {
+                font_size_half_pt: Some(20),
+                ..Default::default()
+            },
+        });
+        fn_par.inlines.push(InlineNode::Text {
+            text: "1".to_owned(),
+            style: RunStyle {
+                font_size_half_pt: Some(14),
+                vshift_sp: -237_825,
+                ..Default::default()
+            },
+        });
+        fn_par.inlines.push(InlineNode::FootnoteRef { footnote_id: 9 });
+        refine_paragraph_post_capture(&mut fn_par, false);
+        assert_eq!(fn_par.inlines.len(), 2);
+        assert!(matches!(
+            fn_par.inlines[1],
+            InlineNode::FootnoteRef { footnote_id: 9 }
+        ));
     }
 }

@@ -1760,7 +1760,7 @@ static inline int hjfy_docx_extract_single_char_in_hlist(halfword p, internalfon
 }
 
 /* Try to decode an inline \oalign vlist_node (e.g. \c{C} = row1:'C', row2:cedilla 0x18) into par_id. */
-static inline int hjfy_docx_try_emit_oalign_accent(uint32_t par_id, halfword vlist_head) {
+static inline int hjfy_docx_try_emit_oalign_accent(uint32_t par_id, halfword vlist_head, scaled vshift_sp) {
     internalfontnumber f1 = 0, f2 = 0;
     uint32_t c1 = 0, c2 = 0;
     int rows = 0;
@@ -1791,8 +1791,8 @@ static inline int hjfy_docx_try_emit_oalign_accent(uint32_t par_id, halfword vli
         scaled fsize1 = (f1 > 0) ? fontsize[f1] : (10 * 65536);
         scaled fsize2 = (f2 > 0) ? fontsize[f2] : fsize1;
         /* Emit accent first, then base char so tex_encoding::compose_tex_accent builds Ç/ç/ş */
-        hjfy_docx_par_push_char(par_id, c2, 0, tfn2, "", "", "", fsize2);
-        hjfy_docx_par_push_char(par_id, c1, 0, tfn1, "", "", "", fsize1);
+        hjfy_docx_par_push_char(par_id, c2, 0, tfn2, "", "", "", fsize2, (int32_t)vshift_sp);
+        hjfy_docx_par_push_char(par_id, c1, 0, tfn1, "", "", "", fsize1, (int32_t)vshift_sp);
         return 1;
     }
     return 0;
@@ -1848,7 +1848,9 @@ static inline int hjfy_docx_is_ot1_underscore_vbox(halfword inner) {
     return rule_cnt == 1;
 }
 
-/* Walk an unbroken horizontal list and push inline runs/math/images/links/footnotes to `par_id`. */
+/* Walk an unbroken horizontal list and push inline runs/math/images/links/footnotes to `par_id`.
+ * `vshift_sp` accumulates TeX `shift_amount` from enclosing inline `hlist_node`s (<0 = \raise, >0 = \lower)
+ * so LaTeX2e 2026+ non-math `\textsuperscript`/`\textsubscript` and `\raisebox` preserve vertical alignment. */
 static inline void hjfy_docx_walk_hlist_nodes(
     uint32_t par_id,
     halfword p,
@@ -1858,6 +1860,7 @@ static inline void hjfy_docx_walk_hlist_nodes(
     int *in_inline_math,
     scaled enclosing_w,
     scaled enclosing_h,
+    scaled vshift_sp,
     int depth
 ) {
     if (depth > 16 || depth < -16) return;
@@ -1884,7 +1887,7 @@ static inline void hjfy_docx_walk_hlist_nodes(
                     }
                 }
                 scaled fsize = (f > 0) ? fontsize[f] : (10 * 65536);
-                hjfy_docx_par_push_char(par_id, ch, 0, tfn, "", "", "", fsize);
+                hjfy_docx_par_push_char(par_id, ch, 0, tfn, "", "", "", fsize, (int32_t)vshift_sp);
             }
         } else {
             quarterword t = zmem[p].hh.b0;
@@ -1898,7 +1901,7 @@ static inline void hjfy_docx_walk_hlist_nodes(
                 uint8_t kind = HJFY_DOCX_ANCHOR_KIND(p);
                 uint32_t hid = HJFY_DOCX_ANCHOR_HANDLE(p);
                 if (kind == HJFY_DOCX_ANCHOR_MATH) {
-                    hjfy_docx_par_push_math_ref(par_id, hid, 0);
+                    hjfy_docx_par_push_math_ref(par_id, hid, 0, (int32_t)vshift_sp);
                 } else if (kind == HJFY_DOCX_ANCHOR_IMAGE) {
                     hjfy_docx_par_push_image_ref(par_id, hid);
                 }
@@ -1911,7 +1914,7 @@ static inline void hjfy_docx_walk_hlist_nodes(
                 const char *cjk_fam = HJFY_NODE_CJK_MONO(p) ? "tt" : "";
                 const char *cjk_ser = HJFY_NODE_CJK_BOLD(p) ? "bx" : "";
                 const char *cjk_shp = HJFY_NODE_CJK_ITALIC(p) ? "it" : "";
-                hjfy_docx_par_push_char(par_id, cp, 1, "", cjk_fam, cjk_ser, cjk_shp, fsize);
+                hjfy_docx_par_push_char(par_id, cp, 1, "", cjk_fam, cjk_ser, cjk_shp, fsize, (int32_t)vshift_sp);
             } else if (t == 6) { /* ligature_node: decode from original input lig_ptr (immune to autoinst TFM slot permutations) */
                 internalfontnumber f = (internalfontnumber)zmem[p + 1].hh.b0;
                 if (f > 0) last_font = f;
@@ -1939,14 +1942,14 @@ static inline void hjfy_docx_walk_hlist_nodes(
                     else if (raw[0] == '?' && raw[1] == '`') punct_cp = 0x00BF;   /* ¿ */
                 }
                 if (punct_cp != 0) {
-                    hjfy_docx_par_push_char(par_id, punct_cp, 0, tfn, "", "", "", fsize);
+                    hjfy_docx_par_push_char(par_id, punct_cp, 0, tfn, "", "", "", fsize, (int32_t)vshift_sp);
                 } else if (raw_len > 0) {
                     for (size_t li = 0; li < raw_len; ++li) {
-                        hjfy_docx_par_push_char(par_id, (uint32_t)raw[li], 0, tfn, "", "", "", fsize);
+                        hjfy_docx_par_push_char(par_id, (uint32_t)raw[li], 0, tfn, "", "", "", fsize, (int32_t)vshift_sp);
                     }
                 } else {
                     uint32_t ch = (uint32_t)zmem[p + 1].hh.b1;
-                    hjfy_docx_par_push_char(par_id, ch, 0, tfn, "", "", "", fsize);
+                    hjfy_docx_par_push_char(par_id, ch, 0, tfn, "", "", "", fsize, (int32_t)vshift_sp);
                 }
             } else if (t == 10) { /* glue_node: skip \leaders inside 0pt \rlap/\llap boxes (depth < 0); only treat stretchable zero-width glue (\hss/\hfil) as word space at top level (depth == 0) so `listings` `columns=fixed` `\hbox{\hss c\hss}` doesn't insert spaces between every character */
                 int in_zero_box = (depth < 0);
@@ -1962,7 +1965,7 @@ static inline void hjfy_docx_walk_hlist_nodes(
                 if (zmem[p + 1].cint >= 262144) {
                     hjfy_docx_par_push_space(par_id);
                 }
-            } else if (t == 0) { /* nested hlist_node (e.g. \mbox, accent box, \Gscale@box, \rlap) */
+            } else if (t == 0) { /* nested hlist_node (e.g. \mbox, \textsuperscript, \raisebox, \Gscale@box, \rlap) */
                 halfword inner = zmem[p + 5].hh.v.RH;
                 if (inner != -268435455L) {
                     scaled bw = zmem[p + 1].cint;
@@ -1975,9 +1978,10 @@ static inline void hjfy_docx_walk_hlist_nodes(
                         next_w = bw;
                         next_h = bh;
                     }
+                    scaled next_vshift = vshift_sp + zmem[p + 4].cint;
                     int abs_depth = depth < 0 ? -depth : depth;
                     int next_depth = (bw == 0 || depth < 0) ? -(abs_depth + 1) : (abs_depth + 1);
-                    hjfy_docx_walk_hlist_nodes(par_id, inner, nfss_fam, nfss_ser, nfss_shp, in_inline_math, next_w, next_h, next_depth);
+                    hjfy_docx_walk_hlist_nodes(par_id, inner, nfss_fam, nfss_ser, nfss_shp, in_inline_math, next_w, next_h, next_vshift, next_depth);
                     /* Left-aligned fixed-width label boxes like LaTeX's `\numberline`
                      * (`\hbox to \@tempdima{1.2\hfil}`) end with positive stretchable glue
                      * without leading stretchable glue (unlike `listings`'s `\hbox{\hss c\hss}`).
@@ -2014,8 +2018,8 @@ static inline void hjfy_docx_walk_hlist_nodes(
                         hjfy_read_tex_font_name(last_font, utfn, sizeof(utfn));
                         ufsize = fontsize[last_font];
                     }
-                    hjfy_docx_par_push_char(par_id, 0x5Fu, 1, utfn, "", "", "", ufsize);
-                } else if (inner != -268435455L && !hjfy_docx_try_emit_oalign_accent(par_id, inner)
+                    hjfy_docx_par_push_char(par_id, 0x5Fu, 1, utfn, "", "", "", ufsize, (int32_t)vshift_sp);
+                } else if (inner != -268435455L && !hjfy_docx_try_emit_oalign_accent(par_id, inner, vshift_sp)
                     && !hjfy_docx_subtree_has_block_anchor(inner, 0)) {
                     int abs_depth = depth < 0 ? -depth : depth;
                     int row_idx = 0;
@@ -2029,7 +2033,7 @@ static inline void hjfy_docx_walk_hlist_nodes(
                                     if (row_idx > 0) {
                                         hjfy_docx_par_push_space(par_id);
                                     }
-                                    hjfy_docx_walk_hlist_nodes(par_id, vinner, nfss_fam, nfss_ser, nfss_shp, in_inline_math, enclosing_w, enclosing_h, abs_depth + 1);
+                                    hjfy_docx_walk_hlist_nodes(par_id, vinner, nfss_fam, nfss_ser, nfss_shp, in_inline_math, enclosing_w, enclosing_h, vshift_sp, abs_depth + 1);
                                     row_idx++;
                                 }
                             }
@@ -2134,6 +2138,31 @@ static inline void hjfy_docx_record_par_start(void) {
     }
 }
 
+/* Detect paragraph horizontal alignment from TeX's \leftskip (eqtb 26635) and
+ * \rightskip (eqtb 26636) glue specs right before linebreak():
+ * 0 = Default (justified / neither stretches), 1 = Left (\raggedright / \flushleft),
+ * 2 = Center (\centering / \center), 3 = Right (\raggedleft / \flushright). */
+static inline uint8_t hjfy_docx_detect_par_align(void) {
+    halfword lspec = zeqtb[26635].hh.v.RH;
+    halfword rspec = zeqtb[26636].hh.v.RH;
+    int l_inf = (lspec != -268435455L && lspec != membot
+        && zmem[lspec].hh.b0 >= 1 && zmem[lspec + 2].cint > 0);
+    int r_inf = (rspec != -268435455L && rspec != membot
+        && zmem[rspec].hh.b0 >= 1 && zmem[rspec + 2].cint > 0);
+    if (l_inf && r_inf) return 2;
+    if (l_inf && !r_inf) return 3;
+    if (!l_inf && r_inf) return 1;
+    /* Also handle ragged2e's finite stretch (\RaggedRight / \RaggedLeft: 0pt plus >= 10pt). */
+    int l_fin = (lspec != -268435455L && lspec != membot
+        && zmem[lspec].hh.b0 == 0 && zmem[lspec + 2].cint >= 10 * 65536);
+    int r_fin = (rspec != -268435455L && rspec != membot
+        && zmem[rspec].hh.b0 == 0 && zmem[rspec + 2].cint >= 10 * 65536);
+    if (l_fin && r_fin) return 2;
+    if (l_fin && !r_fin) return 3;
+    if (!l_fin && r_fin) return 1;
+    return 0;
+}
+
 /* Capture the current horizontal paragraph right before linebreak() runs. */
 static inline void hjfy_docx_capture_current_par(void) {
     if (!hjfy_docx_enabled() || outputactive) return;
@@ -2163,13 +2192,15 @@ static inline void hjfy_docx_capture_current_par(void) {
 
     internalfontnumber f = zeqtb[27689].hh.v.RH;
     scaled fsize = (f > 0) ? fontsize[f] : (10 * 65536);
+    uint8_t par_align = hjfy_docx_detect_par_align();
 
     uint32_t par_id = hjfy_docx_begin_par(
         env_name, strlen(env_name),
         macro_chain, chain_len,
         fsize,
         list_depth,
-        0
+        0,
+        par_align
     );
     if (par_id == 0) return;
 
@@ -2180,6 +2211,7 @@ static inline void hjfy_docx_capture_current_par(void) {
         nfss_fam, nfss_ser, nfss_shp,
         &in_inline_math,
         0, 0,
+        0,
         0
     );
     hjfy_docx_end_par(par_id);
@@ -2407,12 +2439,12 @@ static inline uint32_t hjfy_docx_capture_halign(void) {
                         if (nested == 0 && cell_head != -268435455L) {
                             /* Standard l/c/r restricted horizontal cell */
                             uint32_t cell_par = hjfy_docx_begin_par(
-                                env_name, strlen(env_name), "", 0, fsize, 0, 1
+                                env_name, strlen(env_name), "", 0, fsize, 0, 1, 0
                             );
                             if (cell_par != 0) {
                                 int in_m = 0;
                                 hjfy_docx_walk_hlist_nodes(
-                                    cell_par, cell_head, nfss_fam, nfss_ser, nfss_shp, &in_m, 0, 0, 0
+                                    cell_par, cell_head, nfss_fam, nfss_ser, nfss_shp, &in_m, 0, 0, 0, 0
                                 );
                                 hjfy_docx_end_par(cell_par);
                                 hjfy_docx_table_cell_add_block(tbl_id, HJFY_DOCX_ANCHOR_PAR, cell_par);
@@ -2514,10 +2546,10 @@ static inline void hjfy_docx_walk_shipout_rec(halfword p, scaled enclosing_w, sc
                     halfword inner = zmem[p + 5].hh.v.RH;
                     if (inner != -268435455L && !hjfy_docx_subtree_has_anchor(inner, 0)
                         && hjfy_docx_is_caption_hbox(inner)) {
-                        uint32_t cap_id = hjfy_docx_begin_par("figure", 6, "@makecaption", 12, 10 * 65536, 0, 0);
+                        uint32_t cap_id = hjfy_docx_begin_par("figure", 6, "@makecaption", 12, 10 * 65536, 0, 0, 0);
                         if (cap_id != 0) {
                             int in_m = 0;
-                            hjfy_docx_walk_hlist_nodes(cap_id, inner, "", "", "", &in_m, 0, 0, 0);
+                            hjfy_docx_walk_hlist_nodes(cap_id, inner, "", "", "", &in_m, 0, 0, 0, 0);
                             hjfy_docx_end_par(cap_id);
                             hjfy_docx_shipout_commit_anchor(HJFY_DOCX_ANCHOR_PAR, cap_id);
                         }

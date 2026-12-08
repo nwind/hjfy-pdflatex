@@ -217,7 +217,8 @@ uint32_t hjfy_docx_begin_par(
     size_t chain_len,
     int32_t font_size_sp,
     uint8_t list_depth,
-    uint8_t is_restricted_cell
+    uint8_t is_restricted_cell,
+    uint8_t align
 );
 void     hjfy_docx_par_push_char(
     uint32_t par_id,
@@ -227,10 +228,11 @@ void     hjfy_docx_par_push_char(
     const char *nfss_fam,
     const char *nfss_ser,
     const char *nfss_shp,
-    int32_t font_size_sp
+    int32_t font_size_sp,
+    int32_t vshift_sp
 );
 void     hjfy_docx_par_push_space(uint32_t par_id);
-void     hjfy_docx_par_push_math_ref(uint32_t par_id, uint32_t math_id, uint8_t is_display);
+void     hjfy_docx_par_push_math_ref(uint32_t par_id, uint32_t math_id, uint8_t is_display, int32_t vshift_sp);
 void     hjfy_docx_par_push_image_ref(uint32_t par_id, uint32_t image_id);
 void     hjfy_docx_par_push_footnote_ref(uint32_t par_id, uint32_t footnote_id);
 void     hjfy_docx_par_push_link_start(uint32_t par_id, const char *target, size_t target_len, uint8_t is_external);
