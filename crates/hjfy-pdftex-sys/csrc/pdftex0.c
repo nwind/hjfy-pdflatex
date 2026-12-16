@@ -12223,8 +12223,12 @@ zscansomethinginternal ( smallnumber level , boolean negative )
       if ( curchr == 2 ) 
       curval = membot ;
       else curval = 0 ;
+#ifdef HJFY_CJK
+      tx = hjfy_docx_effective_tail ( curlist .headfield , curlist .tailfield ) ;
+#else
       tx = curlist .tailfield ;
-      if ( ! ( tx >= himemmin ) ) {
+#endif
+      if ( ( tx != curlist .headfield ) && ! ( tx >= himemmin ) ) {
 	  
 	if ( ( mem [tx ].hh.b0 == 9 ) && ( mem [tx ].hh.b1 == 3 ) ) 
 	{
@@ -12243,7 +12247,7 @@ zscansomethinginternal ( smallnumber level , boolean negative )
 	curval = -1 ;
       } 
       else curvallevel = curchr ;
-      if ( ! ( tx >= himemmin ) && ( curlist .modefield != 0 ) ) 
+      if ( ( tx != curlist .headfield ) && ! ( tx >= himemmin ) && ( curlist .modefield != 0 ) ) 
       switch ( curchr ) 
       {case 0 : 
 	if ( mem [tx ].hh.b0 == 12 ) 
@@ -32208,6 +32212,9 @@ zvertbreak ( halfword p , scaled h , scaled d )
   halfword bestplace  ;
   scaled prevdp  ;
   smallnumber t  ;
+#ifdef HJFY_CJK
+  p = hjfy_docx_skip_anchors ( p ) ;
+#endif
   prevp = p ;
   leastcost = 1073741823L ;
   activewidth [1 ]= 0 ;
@@ -32221,6 +32228,13 @@ zvertbreak ( halfword p , scaled h , scaled d )
       
     if ( p == -268435455L ) 
     pi = -10000 ;
+#ifdef HJFY_CJK
+    else if ( HJFY_NODE_IS_DOCX_ANCHOR ( p ) ) 
+    {
+      p = mem [p ].hh .v.RH ;
+      continue ;
+    }
+#endif
     else switch ( mem [p ].hh.b0 ) 
     {case 0 : 
     case 1 : 
@@ -32249,9 +32263,16 @@ zvertbreak ( halfword p , scaled h , scaled d )
       break ;
     case 11 : 
       {
+#ifdef HJFY_CJK
+	halfword hjfy_nxt = hjfy_docx_skip_anchors ( mem [p ].hh .v.RH ) ;
+	if ( hjfy_nxt == -268435455L ) 
+	t = 12 ;
+	else t = mem [hjfy_nxt ].hh.b0 ;
+#else
 	if ( mem [p ].hh .v.RH == -268435455L ) 
 	t = 12 ;
 	else t = mem [mem [p ].hh .v.RH ].hh.b0 ;
+#endif
 	if ( t == 10 ) 
 	pi = 0 ;
 	else goto lab90 ;
@@ -32883,6 +32904,10 @@ buildpage ( void )
   return ;
   do {
       lab22: p = mem [memtop - 1 ].hh .v.RH ;
+#ifdef HJFY_CJK
+    if ( HJFY_NODE_IS_DOCX_ANCHOR ( p ) ) 
+      goto lab80 ;
+#endif
     if ( lastglue != 268435455L ) 
     deleteglueref ( lastglue ) ;
     lastpenalty = 0 ;
@@ -32948,18 +32973,38 @@ buildpage ( void )
     case 10 : 
       if ( pagecontents < 2 ) 
       goto lab31 ;
+#ifdef HJFY_CJK
+      else {
+	halfword hjfy_pt = hjfy_docx_effective_tail ( memtop - 2 , pagetail ) ;
+	if ( ( hjfy_pt != memtop - 2 ) && ( mem [hjfy_pt ].hh.b0 < 9 ) ) 
+	  pi = 0 ;
+	else goto lab90 ;
+      }
+#else
       else if ( ( mem [pagetail ].hh.b0 < 9 ) ) 
       pi = 0 ;
       else goto lab90 ;
+#endif
       break ;
     case 11 : 
       if ( pagecontents < 2 ) 
       goto lab31 ;
+#ifdef HJFY_CJK
+      else {
+	halfword hjfy_nxt = hjfy_docx_skip_anchors ( mem [p ].hh .v.RH ) ;
+	if ( hjfy_nxt == -268435455L ) 
+	  return ;
+	else if ( mem [hjfy_nxt ].hh.b0 == 10 ) 
+	  pi = 0 ;
+	else goto lab90 ;
+      }
+#else
       else if ( mem [p ].hh .v.RH == -268435455L ) 
       return ;
       else if ( mem [mem [p ].hh .v.RH ].hh.b0 == 10 ) 
       pi = 0 ;
       else goto lab90 ;
+#endif
       break ;
     case 12 : 
       if ( pagecontents < 2 ) 
@@ -33730,79 +33775,92 @@ zbeginbox ( integer boxcontext )
 	} 
 	error () ;
       } 
-      else if ( ( curlist .modefield == 1 ) && ( curlist .headfield == curlist 
-      .tailfield ) ) 
-      {
-	youcant () ;
-	{
-	  helpptr = 2 ;
-	  helpline [1 ]= 1497 ;
-	  helpline [0 ]= 1498 ;
-	} 
-	error () ;
-      } 
       else {
-	  
+#ifdef HJFY_CJK
+	tx = hjfy_docx_effective_tail ( curlist .headfield , curlist .tailfield ) ;
+#else
 	tx = curlist .tailfield ;
-	if ( ! ( tx >= himemmin ) ) {
-	    
-	  if ( ( mem [tx ].hh.b0 == 9 ) && ( mem [tx ].hh.b1 == 3 ) ) 
+#endif
+	if ( ( curlist .modefield == 1 ) && ( curlist .headfield == tx ) ) 
+	{
+	  youcant () ;
 	  {
-	    r = curlist .headfield ;
-	    do {
-		q = r ;
-	      r = mem [q ].hh .v.RH ;
-	    } while ( ! ( r == tx ) ) ;
-	    tx = q ;
+	    helpptr = 2 ;
+	    helpline [1 ]= 1497 ;
+	    helpline [0 ]= 1498 ;
 	  } 
+	  error () ;
 	} 
-	if ( ! ( tx >= himemmin ) ) {
-	    
-	  if ( ( mem [tx ].hh.b0 == 0 ) || ( mem [tx ].hh.b0 == 1 ) ) 
-	  {
-	    q = curlist .headfield ;
-	    p = -268435455L ;
-	    do {
-		r = p ;
-	      p = q ;
-	      fm = false ;
-	      if ( ! ( q >= himemmin ) ) {
-		  
-		if ( mem [q ].hh.b0 == 7 ) 
-		{
-		  {register integer for_end; m = 1 ;for_end = mem [q ]
-		  .hh.b1 ; if ( m <= for_end) do 
-		    p = mem [p ].hh .v.RH ;
-		  while ( m++ < for_end ) ;} 
-		  if ( p == tx ) 
-		  goto lab30 ;
-		} 
-		else if ( ( mem [q ].hh.b0 == 9 ) && ( mem [q ].hh.b1 == 2 
-		) ) 
-		fm = true ;
-	      } 
-	      q = mem [p ].hh .v.RH ;
-	    } while ( ! ( q == tx ) ) ;
-	    q = mem [tx ].hh .v.RH ;
-	    mem [p ].hh .v.RH = q ;
-	    mem [tx ].hh .v.RH = -268435455L ;
-	    if ( q == -268435455L ) {
-		
-	      if ( fm ) 
-	      confusion ( 1495 ) ;
-	      else curlist .tailfield = p ;
-	    } 
-	    else if ( fm ) 
+	else {
+	  if ( ( tx != curlist .headfield ) && ! ( tx >= himemmin ) ) {
+	      
+	    if ( ( mem [tx ].hh.b0 == 9 ) && ( mem [tx ].hh.b1 == 3 ) ) 
 	    {
-	      curlist .tailfield = r ;
-	      mem [r ].hh .v.RH = -268435455L ;
-	      flushnodelist ( p ) ;
+	      r = curlist .headfield ;
+	      do {
+		  q = r ;
+		r = mem [q ].hh .v.RH ;
+	      } while ( ! ( r == tx ) ) ;
+	      tx = q ;
 	    } 
-	    curbox = tx ;
-	    mem [curbox + 4 ].cint = 0 ;
 	  } 
+	  if ( ( tx != curlist .headfield ) && ! ( tx >= himemmin ) ) {
+	      
+	    if ( ( mem [tx ].hh.b0 == 0 ) || ( mem [tx ].hh.b0 == 1 ) ) 
+	    {
+	      q = curlist .headfield ;
+	      p = -268435455L ;
+	      do {
+		  r = p ;
+		p = q ;
+		fm = false ;
+		if ( ! ( q >= himemmin ) ) {
+		    
+		  if ( mem [q ].hh.b0 == 7 ) 
+		  {
+		    {register integer for_end; m = 1 ;for_end = mem [q ]
+		    .hh.b1 ; if ( m <= for_end) do 
+		      p = mem [p ].hh .v.RH ;
+		    while ( m++ < for_end ) ;} 
+		    if ( p == tx ) 
+		    goto lab30 ;
+		  } 
+		  else if ( ( mem [q ].hh.b0 == 9 ) && ( mem [q ].hh.b1 == 2 
+		  ) ) 
+		  fm = true ;
+		} 
+		q = mem [p ].hh .v.RH ;
+	      } while ( ! ( q == tx ) ) ;
+	      q = mem [tx ].hh .v.RH ;
+	      mem [p ].hh .v.RH = q ;
+	      mem [tx ].hh .v.RH = -268435455L ;
+	      if ( q == -268435455L ) {
+		  
+		if ( fm ) 
+		confusion ( 1495 ) ;
+		else curlist .tailfield = p ;
+	      } 
+	      else if ( fm ) 
+	      {
+#ifdef HJFY_CJK
+		halfword hjfy_after = mem [q ].hh .v.RH ;
+		mem [r ].hh .v.RH = hjfy_after ;
+		mem [q ].hh .v.RH = -268435455L ;
+		if ( hjfy_after == -268435455L )
+		  curlist .tailfield = r ;
+		flushnodelist ( p ) ;
+#else
+		curlist .tailfield = r ;
+		mem [r ].hh .v.RH = -268435455L ;
+		flushnodelist ( p ) ;
+#endif
+	      } 
+	      curbox = tx ;
+	      mem [curbox + 4 ].cint = 0 ;
+	    } 
+	  } 
+	  lab30: ;
 	} 
-	lab30: ;
       } 
     } 
     break ;
@@ -34163,8 +34221,12 @@ deletelast ( void )
   boolean fm  ;
   halfword tx  ;
   quarterword m  ;
-  if ( ( curlist .modefield == 1 ) && ( curlist .tailfield == curlist 
-  .headfield ) ) 
+#ifdef HJFY_CJK
+  tx = hjfy_docx_effective_tail ( curlist .headfield , curlist .tailfield ) ;
+#else
+  tx = curlist .tailfield ;
+#endif
+  if ( ( curlist .modefield == 1 ) && ( tx == curlist .headfield ) ) 
   {
     if ( ( curchr != 10 ) || ( lastglue != 268435455L ) ) 
     {
@@ -34183,8 +34245,7 @@ deletelast ( void )
   } 
   else {
       
-    tx = curlist .tailfield ;
-    if ( ! ( tx >= himemmin ) ) {
+    if ( ( tx != curlist .headfield ) && ! ( tx >= himemmin ) ) {
 	
       if ( ( mem [tx ].hh.b0 == 9 ) && ( mem [tx ].hh.b1 == 3 ) ) 
       {
@@ -34196,7 +34257,7 @@ deletelast ( void )
 	tx = q ;
       } 
     } 
-    if ( ! ( tx >= himemmin ) ) {
+    if ( ( tx != curlist .headfield ) && ! ( tx >= himemmin ) ) {
 	
       if ( mem [tx ].hh.b0 == curchr ) 
       {
@@ -34233,9 +34294,18 @@ deletelast ( void )
 	} 
 	else if ( fm ) 
 	{
+#ifdef HJFY_CJK
+	  halfword hjfy_after = mem [q ].hh .v.RH ;
+	  mem [r ].hh .v.RH = hjfy_after ;
+	  mem [q ].hh .v.RH = -268435455L ;
+	  if ( hjfy_after == -268435455L )
+	    curlist .tailfield = r ;
+	  flushnodelist ( p ) ;
+#else
 	  curlist .tailfield = r ;
 	  mem [r ].hh .v.RH = -268435455L ;
 	  flushnodelist ( p ) ;
+#endif
 	} 
 	flushnodelist ( tx ) ;
       } 

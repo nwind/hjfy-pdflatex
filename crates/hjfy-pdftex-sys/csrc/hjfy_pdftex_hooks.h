@@ -787,6 +787,33 @@ static inline void hjfy_docx_append_anchor_to_list(halfword list_head_holder, ui
     zmem[p].hh.v.RH = anchor;
 }
 
+/* Return the last non-DOCX-anchor node in the list headed by `head` (or `head` if
+ * empty/anchors-only). Keeps zero-width DOCX anchor whatsits transparent to TeX's
+ * \lastbox, \lastpenalty, \lastkern, \lastskip, \lastnodetype, \unpenalty, \unkern,
+ * \unskip, and page-break adjacency checks (e.g. amsmath \measure@). */
+static inline halfword hjfy_docx_effective_tail(halfword head, halfword tail) {
+    if (tail == head || tail >= himemmin || !HJFY_NODE_IS_DOCX_ANCHOR(tail)) {
+        return tail;
+    }
+    halfword last_real = head;
+    halfword p = zmem[head].hh.v.RH;
+    while (p != -268435455L) {
+        if (!HJFY_NODE_IS_DOCX_ANCHOR(p)) {
+            last_real = p;
+        }
+        p = zmem[p].hh.v.RH;
+    }
+    return last_real;
+}
+
+/* Skip any consecutive leading DOCX anchor nodes starting at `p`. */
+static inline halfword hjfy_docx_skip_anchors(halfword p) {
+    while (HJFY_NODE_IS_DOCX_ANCHOR(p)) {
+        p = zmem[p].hh.v.RH;
+    }
+    return p;
+}
+
 /* Record scanned image path & page in scanimage() before flushstr(s). */
 static inline void hjfy_docx_record_scanned_image(integer objnum, strnumber s, integer page_num, integer img_idx) {
     if (!hjfy_docx_enabled() || hjfy_docx_image_count >= HJFY_MAX_SCANNED_IMAGES) {
@@ -1267,18 +1294,44 @@ static inline void hjfy_docx_emit_math_char_field(uint32_t math_id, halfword fie
     );
 }
 
-/* Find the first TABLE_START anchor inside a box subtree (e.g. \begin{aligned}/\begin{pmatrix}). */
+/* Find the first TABLE_START anchor inside a box subtree (e.g. \begin{aligned}/\begin{pmatrix}),
+ * skipping over real inline math spans (`math_node(before)` followed by `ANCHOR_MATH`) so a nested
+ * `\begin{cases}` / `\begin{pmatrix}` inside an `fleqn` display equation or `\boxed{...}` is not
+ * mistaken for the entire sub_box, which would drop the outer formula and equation number. */
 static inline uint32_t hjfy_docx_find_table_anchor(halfword p, int depth) {
     if (depth > 16) return 0;
+    int math_depth = 0;
+    uint8_t math_skip_stack[16];
+    int skip_count = 0;
     while (p != -268435455L) {
         if (p < himemmin) {
-            if (HJFY_NODE_IS_DOCX_ANCHOR(p) && HJFY_DOCX_ANCHOR_KIND(p) == HJFY_DOCX_ANCHOR_TABLE_START) {
-                return HJFY_DOCX_ANCHOR_HANDLE(p);
-            }
             quarterword t = zmem[p].hh.b0;
-            if (t == 0 || t == 1) {
-                uint32_t found = hjfy_docx_find_table_anchor(zmem[p + 5].hh.v.RH, depth + 1);
-                if (found != 0) return found;
+            if (t == 9) { /* math_node: subtype 0 = before, 1 = after */
+                quarterword sub = zmem[p].hh.b1;
+                if (sub == 0) {
+                    halfword nxt = zmem[p].hh.v.RH;
+                    uint8_t should_skip = (nxt != -268435455L && nxt < himemmin
+                        && HJFY_NODE_IS_DOCX_ANCHOR(nxt)
+                        && HJFY_DOCX_ANCHOR_KIND(nxt) == HJFY_DOCX_ANCHOR_MATH) ? 1 : 0;
+                    if (math_depth < 16) {
+                        math_skip_stack[math_depth] = should_skip;
+                    }
+                    math_depth++;
+                    if (should_skip) skip_count++;
+                } else if (sub == 1 && math_depth > 0) {
+                    math_depth--;
+                    if (math_depth < 16 && math_skip_stack[math_depth]) {
+                        if (skip_count > 0) skip_count--;
+                    }
+                }
+            } else if (skip_count == 0) {
+                if (HJFY_NODE_IS_DOCX_ANCHOR(p) && HJFY_DOCX_ANCHOR_KIND(p) == HJFY_DOCX_ANCHOR_TABLE_START) {
+                    return HJFY_DOCX_ANCHOR_HANDLE(p);
+                }
+                if (t == 0 || t == 1) {
+                    uint32_t found = hjfy_docx_find_table_anchor(zmem[p + 5].hh.v.RH, depth + 1);
+                    if (found != 0) return found;
+                }
             }
         }
         p = zmem[p].hh.v.RH;
@@ -1369,7 +1422,7 @@ static inline void hjfy_docx_walk_math_subbox(
                     hjfy_docx_flush_subbox_text(math_id, txt, &pos, is_top_display, *emitted_math);
                     hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_MATH_REF, h, 0, NULL, 0);
                     *emitted_math = 1;
-                } else if (k == HJFY_DOCX_ANCHOR_TABLE_START && h != 0) {
+                } else if (k == HJFY_DOCX_ANCHOR_TABLE_START && h != 0 && in_math == 0) {
                     hjfy_docx_flush_subbox_text(math_id, txt, &pos, is_top_display, *emitted_math);
                     hjfy_docx_math_push_op(math_id, HJFY_MATH_OP_TABLE_REF, h, 0, NULL, 0);
                     *emitted_math = 1;

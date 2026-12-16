@@ -548,3 +548,123 @@ Right aligned sign-off.
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_fleqn_equation_cases_and_align_numbering_matches_pdf_only() {
+    let dir = std::env::temp_dir().join("hjfy_e2e_docx_fleqn_align_issue2");
+    let _ = fs::remove_dir_all(&dir);
+    let pdf_only_dir = dir.join("pdf_only");
+    let with_docx_dir = dir.join("with_docx");
+    fs::create_dir_all(&pdf_only_dir).expect("create pdf_only dir");
+    fs::create_dir_all(&with_docx_dir).expect("create with_docx dir");
+
+    // Regression test for GitHub issue #2:
+    // 1. In `fleqn` + `amsmath`, `\measure@` runs `\unvbox\z@ \unpenalty \global\setbox\@ne\lastbox`
+    //    on an `\halign` box. Zero-width DOCX anchor whatsits (`TABLE_END`) must remain invisible
+    //    to `\lastbox`, `\unpenalty`, `\unskip`, and `\last*` primitives so `align` numbering and
+    //    PDF layout match PDF-only mode exactly.
+    // 2. Inside an `fleqn` `\begin{equation}` containing `\begin{cases}...\end{cases}`, the outer
+    //    `ANCHOR_MATH` and `(1)` tag must be preserved in DOCX rather than collapsing to the inner
+    //    `cases` table alone.
+    let tex = r#"\documentclass[fleqn]{article}
+\usepackage{amsmath}
+\begin{document}
+\section{Introduction}
+Intro text before equations.
+\begin{equation}
+F_{\mathrm{D}}(z)=
+\begin{cases}
+1, & D(z),\\
+0, & \text{otherwise},
+\end{cases}
+\label{eq:c}
+\end{equation}
+where
+\begin{align}
+D(z) &= \left[\delta(z)>1.2\right] \wedge \left[\beta(z)>P_{5}\{\beta(t)\}\right],\\
+C(z) &= \left[z_{\mathrm{c}}(t)\ \text{is finite and in range}\right] \wedge \left[z>z_{\mathrm{c}}(t)\right].
+\end{align}
+\end{document}
+"#;
+    fs::write(pdf_only_dir.join("paper.tex"), tex).expect("write pdf_only paper.tex");
+    fs::write(with_docx_dir.join("paper.tex"), tex).expect("write with_docx paper.tex");
+
+    // Compile PDF-only (two passes so cross-references converge identically to multipass DOCX).
+    for pass in 1..=2 {
+        let out = Command::new(bin_path())
+            .current_dir(&pdf_only_dir)
+            .args(["-halt-on-error", "-interaction=nonstopmode", "paper.tex"])
+            .output()
+            .expect("run PDF-only pass");
+        assert!(
+            out.status.success(),
+            "PDF-only pass {pass} failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Compile PDF + DOCX simultaneously with `-halt-on-error`.
+    let docx_out = Command::new(bin_path())
+        .current_dir(&with_docx_dir)
+        .args([
+            "--hjfy-docx=paper.docx",
+            "-halt-on-error",
+            "-interaction=nonstopmode",
+            "paper.tex",
+        ])
+        .output()
+        .expect("run DOCX+PDF compile");
+    assert!(
+        docx_out.status.success(),
+        "DOCX+PDF compile failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&docx_out.stdout),
+        String::from_utf8_lossy(&docx_out.stderr)
+    );
+
+    let pdf_only_path = pdf_only_dir.join("paper.pdf");
+    let with_docx_pdf_path = with_docx_dir.join("paper.pdf");
+    let docx_path = with_docx_dir.join("paper.docx");
+    assert!(pdf_only_path.is_file(), "expected pdf_only/paper.pdf");
+    assert!(with_docx_pdf_path.is_file(), "expected with_docx/paper.pdf");
+    assert!(docx_path.is_file(), "expected with_docx/paper.docx");
+
+    // If `pdftotext` is installed, verify exact text parity between PDF-only and DOCX+PDF outputs.
+    if let (Ok(t1), Ok(t2)) = (
+        Command::new("pdftotext").args([pdf_only_path.as_os_str(), "-".as_ref()]).output(),
+        Command::new("pdftotext").args([with_docx_pdf_path.as_os_str(), "-".as_ref()]).output(),
+    ) && t1.status.success()
+        && t2.status.success()
+    {
+        let txt1 = String::from_utf8_lossy(&t1.stdout);
+        let txt2 = String::from_utf8_lossy(&t2.stdout);
+        assert_eq!(txt1, txt2, "PDF text must match PDF-only mode exactly");
+        assert!(txt2.contains("(1)"), "expected (1) in PDF:\n{txt2}");
+        assert!(txt2.contains("(2)"), "expected (2) in PDF:\n{txt2}");
+        assert!(txt2.contains("(3)"), "expected (3) in PDF:\n{txt2}");
+    }
+
+    // Verify DOCX contains all three equation numbers and the full `F_D(z) = { cases }` formula.
+    let entries = read_zip_entries(&docx_path);
+    let doc_xml = String::from_utf8(entries["word/document.xml"].clone()).expect("utf8 doc xml");
+    assert!(
+        doc_xml.contains("<w:t xml:space=\"preserve\">(1)</w:t>"),
+        "expected equation number (1) in DOCX:\n{doc_xml}"
+    );
+    assert!(
+        doc_xml.contains("<w:t xml:space=\"preserve\">(2)</w:t>"),
+        "expected equation number (2) in DOCX:\n{doc_xml}"
+    );
+    assert!(
+        doc_xml.contains("<w:t xml:space=\"preserve\">(3)</w:t>"),
+        "expected equation number (3) in DOCX:\n{doc_xml}"
+    );
+    assert!(
+        doc_xml.contains("<m:t xml:space=\"preserve\">F</m:t>")
+            && doc_xml.contains("<m:begChr m:val=\"{\"/>")
+            && doc_xml.contains("<m:t xml:space=\"preserve\">otherwise</m:t>"),
+        "expected full fleqn equation with F_D(z) and braced cases in DOCX:\n{doc_xml}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
